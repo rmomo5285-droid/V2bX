@@ -87,7 +87,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 	log.Info("Core ", vc.Type(), " started")
-	nodes := node.New()
+	nodes := node.New(filepath.Join(filepath.Dir(config), "traffic-unacknowledged"))
 	ctx, cancel := context.WithCancel(context.Background())
 	var lifecycle sync.Mutex
 	defer func() {

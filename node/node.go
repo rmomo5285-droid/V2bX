@@ -10,11 +10,12 @@ import (
 )
 
 type Node struct {
-	controllers []*Controller
+	controllers     []*Controller
+	trafficStateDir string
 }
 
-func New() *Node {
-	return &Node{}
+func New(trafficStateDir string) *Node {
+	return &Node{trafficStateDir: trafficStateDir}
 }
 
 func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) (startErr error) {
@@ -31,6 +32,7 @@ func (n *Node) Start(nodes []conf.NodeConfig, core vCore.Core) (startErr error) 
 		}
 		// Register controller service
 		n.controllers[i] = NewController(core, p, &nodes[i].Options)
+		n.controllers[i].trafficStateDir = n.trafficStateDir
 		err = n.controllers[i].Start()
 		if err != nil {
 			return fmt.Errorf("start node controller [%s-%s-%d] error: %s",

@@ -1,7 +1,18 @@
 package node
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
 	"github.com/InazumaV/V2bX/api/panel"
+	vCore "github.com/InazumaV/V2bX/core"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -15,6 +26,7 @@ func (c *Controller) reportUserTrafficTask() error {
 	}
 	c.trafficReportMu.Lock()
 	defer c.trafficReportMu.Unlock()
+	c.replayUnacknowledgedTraffic()
 	c.collectUserTraffic()
 	if len(c.pendingTraffic) > 0 {
 		batch := make([]panel.UserTraffic, 0, len(c.pendingTraffic))
@@ -38,7 +50,29 @@ func (c *Controller) collectUserTraffic() {
 	if readErr != nil {
 		log.WithError(readErr).WithField("tag", c.tag).Warn("Read user traffic failed")
 	}
-	c.limiter.QualifyOnlineDevices(userTraffic)
+	c.mergePendingTraffic(userTraffic)
+}
+
+// drainUserTraffic captures sub-threshold counters before users or nodes are
+// removed so ReportMinTraffic never drops residual bytes at lifecycle edges.
+func (c *Controller) drainUserTraffic(users []panel.UserInfo) {
+	if drainer, ok := c.server.(vCore.TrafficDrainer); ok {
+		userTraffic, readErr := drainer.DrainUserTraffic(c.tag, users)
+		if readErr != nil {
+			log.WithError(readErr).WithField("tag", c.tag).Warn("Drain user traffic failed")
+		}
+		c.mergePendingTraffic(userTraffic)
+		return
+	}
+	if len(users) == 0 {
+		c.collectUserTraffic()
+	}
+}
+
+func (c *Controller) mergePendingTraffic(userTraffic []panel.UserTraffic) {
+	if c.limiter != nil {
+		c.limiter.QualifyOnlineDevices(userTraffic)
+	}
 	for _, traffic := range userTraffic {
 		if c.pendingTraffic == nil {
 			c.pendingTraffic = make(map[int]panel.UserTraffic)
@@ -51,7 +85,198 @@ func (c *Controller) collectUserTraffic() {
 	}
 }
 
+// retireNode stops data-plane traffic before collecting counters when supported.
+func (c *Controller) retireNode() error {
+	c.trafficReportMu.Lock()
+	defer c.trafficReportMu.Unlock()
+	if retirer, ok := c.server.(vCore.NodeTrafficRetirer); ok {
+		traffic, err := retirer.DelNodeWithTraffic(c.tag)
+		c.mergePendingTraffic(traffic)
+		return err
+	}
+	if c.apiClient != nil {
+		c.drainUserTraffic(nil)
+	}
+	return c.server.DelNode(c.tag)
+}
+
+func (c *Controller) flushTrafficBeforeShutdown() error {
+	c.trafficReportMu.Lock()
+	defer c.trafficReportMu.Unlock()
+	if c.apiClient == nil || len(c.pendingTraffic) == 0 {
+		return nil
+	}
+	batch := make([]panel.UserTraffic, 0, len(c.pendingTraffic))
+	for _, traffic := range c.pendingTraffic {
+		batch = append(batch, traffic)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := c.apiClient.ReportUserTrafficWithContext(ctx, batch); err != nil {
+		reportErr := fmt.Errorf("final traffic report for %s has no acknowledgement: %w", c.tag, err)
+		if c.trafficStateDir == "" {
+			return reportErr
+		}
+		path, saveErr := c.saveUnacknowledgedTraffic(batch)
+		if saveErr != nil {
+			return errors.Join(reportErr, fmt.Errorf("save traffic batch: %w", saveErr))
+		}
+		log.WithField("path", path).Warn("Saved unacknowledged traffic for reconciliation")
+		return reportErr
+	}
+	c.pendingTraffic = nil
+	log.WithField("tag", c.tag).Infof("Flushed %d users traffic before close", len(batch))
+	return nil
+}
+
+type savedTrafficRecord struct {
+	NodeTag   string              `json:"NodeTag"`
+	APIHost   string              `json:"APIHost,omitempty"`
+	NodeID    int                 `json:"NodeID,omitempty"`
+	NodeType  string              `json:"NodeType,omitempty"`
+	CreatedAt time.Time           `json:"CreatedAt"`
+	Traffic   []panel.UserTraffic `json:"Traffic"`
+}
+
+func (c *Controller) replaySavedTrafficOnStart() {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	if c.closed {
+		return
+	}
+	c.trafficReportMu.Lock()
+	defer c.trafficReportMu.Unlock()
+	c.replayUnacknowledgedTraffic()
+}
+
+func (c *Controller) matchesSavedTraffic(rec savedTrafficRecord) bool {
+	if rec.NodeTag != "" {
+		return rec.NodeTag == c.tag
+	}
+	if c.apiClient != nil && rec.APIHost != "" {
+		return rec.APIHost == c.apiClient.APIHost &&
+			rec.NodeID == c.apiClient.NodeId &&
+			rec.NodeType == c.apiClient.NodeType
+	}
+	return false
+}
+
+// replayUnacknowledgedTraffic replays pending-*.json files written during a
+// prior shutdown when Xboard could not be reached. Once verified empty, it skips
+// filesystem syscalls on subsequent periodic ticks.
+func (c *Controller) replayUnacknowledgedTraffic() {
+	if c.trafficStateDir == "" || c.apiClient == nil {
+		return
+	}
+	if c.savedTrafficChecked && !c.hasSavedTraffic {
+		return
+	}
+	entries, err := os.ReadDir(c.trafficStateDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			c.savedTrafficChecked = true
+			c.hasSavedTraffic = false
+			return
+		}
+		log.WithError(err).WithField("tag", c.tag).Warn("Read unacknowledged traffic dir failed")
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, "pending-") && strings.HasSuffix(name, ".json") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	remainingForNode := false
+	for _, name := range names {
+		path := filepath.Join(c.trafficStateDir, name)
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			if !os.IsNotExist(readErr) {
+				remainingForNode = true
+			}
+			continue
+		}
+		var rec savedTrafficRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			corruptPath := path + ".corrupt"
+			_ = os.Rename(path, corruptPath)
+			log.WithError(err).WithField("path", corruptPath).Warn("Quarantined corrupt unacknowledged traffic file")
+			continue
+		}
+		if !c.matchesSavedTraffic(rec) {
+			continue
+		}
+		if len(rec.Traffic) == 0 {
+			_ = os.Remove(path)
+			continue
+		}
+		if err := c.apiClient.ReportUserTraffic(rec.Traffic); err != nil {
+			remainingForNode = true
+			log.WithError(err).WithFields(log.Fields{
+				"tag":  c.tag,
+				"path": path,
+			}).Info("Replay unacknowledged traffic failed; will retry")
+			break
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.WithError(err).WithField("path", path).Warn("Remove replayed traffic file failed")
+			remainingForNode = true
+			break
+		}
+		log.WithFields(log.Fields{
+			"tag":   c.tag,
+			"users": len(rec.Traffic),
+			"file":  name,
+		}).Info("Replayed unacknowledged traffic batch")
+	}
+	c.savedTrafficChecked = true
+	c.hasSavedTraffic = remainingForNode
+}
+
 // Online heartbeats are independent of the accounting push interval.
+func (c *Controller) saveUnacknowledgedTraffic(batch []panel.UserTraffic) (string, error) {
+	if err := os.MkdirAll(c.trafficStateDir, 0700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(c.trafficStateDir, ".pending-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	data := savedTrafficRecord{
+		NodeTag:   c.tag,
+		CreatedAt: time.Now().UTC(),
+		Traffic:   batch,
+	}
+	if c.apiClient != nil {
+		data.APIHost = c.apiClient.APIHost
+		data.NodeID = c.apiClient.NodeId
+		data.NodeType = c.apiClient.NodeType
+	}
+	writeErr := json.NewEncoder(file).Encode(data)
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return "", err
+	}
+	path := filepath.Join(c.trafficStateDir, filepath.Base(tmp)[1:len(filepath.Base(tmp))-4]+".json")
+	if err := os.Rename(tmp, path); err != nil {
+		return "", err
+	}
+	c.savedTrafficChecked = true
+	c.hasSavedTraffic = true
+	return path, nil
+}
+
 func (c *Controller) reportOnlineUsersTask() error {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()

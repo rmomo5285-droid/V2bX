@@ -1,141 +1,60 @@
 package counter
 
 import (
-	"io"
 	"net"
+	"sync/atomic"
 
 	"github.com/sagernet/sing/common/bufio"
-
-	"github.com/sagernet/sing/common/buf"
-
-	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/network"
 )
 
-type ConnCounter struct {
-	network.ExtendedConn
-	storage   *TrafficStorage
-	readFunc  network.CountFunc
-	writeFunc network.CountFunc
-}
-
+// NewConnCounter wraps conn with sing's built-in Int64CounterConn so standard
+// reads/writes, ReadWaiter fast paths, VectorisedWriter, and SyscallConn splice
+// all account bytes without bypassing counters.
 func NewConnCounter(conn net.Conn, s *TrafficStorage) net.Conn {
-	return &ConnCounter{
-		ExtendedConn: bufio.NewExtendedConn(conn),
-		storage:      s,
-		readFunc: func(n int64) {
+	return bufio.NewInt64CounterConn(conn, []*atomic.Int64{&s.UpCounter}, []*atomic.Int64{&s.DownCounter})
+}
+
+// NewConnCounterWithConnStats updates both user-level billing counters and
+// per-connection access-log counters in a single CountFunc callback, preserving
+// sing's UnwrapReader/UnwrapWriter zero-copy splice fast paths while halving
+// wrapper slice/closure allocations per connection.
+func NewConnCounterWithConnStats(conn net.Conn, s *TrafficStorage, connUp, connDown *atomic.Int64) net.Conn {
+	if connUp == nil && connDown == nil {
+		return NewConnCounter(conn, s)
+	}
+	return bufio.NewCounterConn(
+		conn,
+		[]network.CountFunc{func(n int64) {
 			s.UpCounter.Add(n)
-		},
-		writeFunc: func(n int64) {
+			if connUp != nil {
+				connUp.Add(n)
+			}
+		}},
+		[]network.CountFunc{func(n int64) {
 			s.DownCounter.Add(n)
-		},
-	}
+			if connDown != nil {
+				connDown.Add(n)
+			}
+		}},
+	)
 }
 
-func (c *ConnCounter) Read(b []byte) (n int, err error) {
-	n, err = c.ExtendedConn.Read(b)
-	c.storage.UpCounter.Add(int64(n))
-	return
-}
-
-func (c *ConnCounter) Write(b []byte) (n int, err error) {
-	n, err = c.ExtendedConn.Write(b)
-	c.storage.DownCounter.Add(int64(n))
-	return
-}
-
-func (c *ConnCounter) ReadBuffer(buffer *buf.Buffer) error {
-	err := c.ExtendedConn.ReadBuffer(buffer)
-	if err != nil {
-		return err
-	}
-	if buffer.Len() > 0 {
-		c.storage.UpCounter.Add(int64(buffer.Len()))
-	}
-	return nil
-}
-
-func (c *ConnCounter) WriteBuffer(buffer *buf.Buffer) error {
-	dataLen := int64(buffer.Len())
-	err := c.ExtendedConn.WriteBuffer(buffer)
-	if err != nil {
-		return err
-	}
-	if dataLen > 0 {
-		c.storage.DownCounter.Add(dataLen)
-	}
-	return nil
-}
-
-func (c *ConnCounter) UnwrapReader() (io.Reader, []network.CountFunc) {
-	return c.ExtendedConn, []network.CountFunc{
-		c.readFunc,
-	}
-}
-
-func (c *ConnCounter) UnwrapWriter() (io.Writer, []network.CountFunc) {
-	return c.ExtendedConn, []network.CountFunc{
-		c.writeFunc,
-	}
-}
-
-func (c *ConnCounter) Upstream() any {
-	return c.ExtendedConn
-}
-
-type PacketConnCounter struct {
-	network.PacketConn
-	storage   *TrafficStorage
-	readFunc  network.CountFunc
-	writeFunc network.CountFunc
-}
-
+// NewPacketConnCounter wraps a PacketConn with sing's built-in Int64CounterPacketConn.
 func NewPacketConnCounter(conn network.PacketConn, s *TrafficStorage) network.PacketConn {
-	return &PacketConnCounter{
-		PacketConn: conn,
-		storage:    s,
-		readFunc: func(n int64) {
-			s.UpCounter.Add(n)
-		},
-		writeFunc: func(n int64) {
-			s.DownCounter.Add(n)
-		},
-	}
+	return bufio.NewInt64CounterPacketConn(conn, []*atomic.Int64{&s.UpCounter}, nil, []*atomic.Int64{&s.DownCounter}, nil)
 }
 
-func (p *PacketConnCounter) ReadPacket(buff *buf.Buffer) (destination M.Socksaddr, err error) {
-	destination, err = p.PacketConn.ReadPacket(buff)
-	if err != nil {
-		return
+// NewPacketConnCounterWithConnStats updates both user-level billing counters
+// and per-session access-log byte counters for UDP packet flows.
+func NewPacketConnCounterWithConnStats(conn network.PacketConn, s *TrafficStorage, connUp, connDown *atomic.Int64) network.PacketConn {
+	readCounters := []*atomic.Int64{&s.UpCounter}
+	writeCounters := []*atomic.Int64{&s.DownCounter}
+	if connUp != nil {
+		readCounters = append(readCounters, connUp)
 	}
-	p.storage.UpCounter.Add(int64(buff.Len()))
-	return
-}
-
-func (p *PacketConnCounter) WritePacket(buff *buf.Buffer, destination M.Socksaddr) (err error) {
-	n := buff.Len()
-	err = p.PacketConn.WritePacket(buff, destination)
-	if err != nil {
-		return
+	if connDown != nil {
+		writeCounters = append(writeCounters, connDown)
 	}
-	if n > 0 {
-		p.storage.DownCounter.Add(int64(n))
-	}
-	return
-}
-
-func (p *PacketConnCounter) UnwrapPacketReader() (network.PacketReader, []network.CountFunc) {
-	return p.PacketConn, []network.CountFunc{
-		p.readFunc,
-	}
-}
-
-func (p *PacketConnCounter) UnwrapPacketWriter() (network.PacketWriter, []network.CountFunc) {
-	return p.PacketConn, []network.CountFunc{
-		p.writeFunc,
-	}
-}
-
-func (p *PacketConnCounter) Upstream() any {
-	return p.PacketConn
+	return bufio.NewInt64CounterPacketConn(conn, readCounters, nil, writeCounters, nil)
 }

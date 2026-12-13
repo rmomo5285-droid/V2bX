@@ -4,14 +4,17 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
+	"github.com/apernet/hysteria/extras/v2/outbounds"
 	"go.uber.org/zap"
 )
 
 var errPanelRuleRejected = errors.New("destination rejected by panel rule")
 var errSafetyRuleRejected = errors.New("destination rejected by node safety rule")
+var errOutboundDialFailed = errors.New("outbound dial failed")
 
 type panelRuleOutbound struct {
 	tag      string
@@ -23,7 +26,14 @@ func (o *panelRuleOutbound) TCP(reqAddr string) (net.Conn, error) {
 	if err := o.check("tcp", reqAddr); err != nil {
 		return nil, err
 	}
-	return o.outbound.TCP(reqAddr)
+	conn, err := o.outbound.TCP(reqAddr)
+	if err != nil {
+		if policyRejectionReason(err) != "" {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", errOutboundDialFailed, err)
+	}
+	return conn, nil
 }
 
 // CheckUDP also checks the configured Hysteria ACL when a session changes target.
@@ -101,4 +111,95 @@ func (c *panelRuleUDPConn) WriteTo(b []byte, addr string) (int, error) {
 		return 0, fmt.Errorf("%w: %s count=%d", errAbuseGuardRejected, decision.Reason, decision.Count)
 	}
 	return c.UDPConn.WriteTo(b, addr)
+}
+
+// safeResolvedPluggableOutbound sits immediately behind Hysteria2's DNS Resolver
+// and rejects any domain whose resolved IPv4 or IPv6 address falls into private,
+// loopback, link-local, or cloud-metadata space before any socket is opened.
+type safeResolvedPluggableOutbound struct {
+	next     outbounds.PluggableOutbound
+	resolver func(outbounds.PluggableOutbound) outbounds.PluggableOutbound
+}
+
+func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *outbounds.AddrEx) error {
+	if reqAddr == nil {
+		return nil
+	}
+	hostPort := net.JoinHostPort(reqAddr.Host, strconv.Itoa(int(reqAddr.Port)))
+	if reason, reject := limiter.CheckSafetyDestination(network, hostPort); reject {
+		return fmt.Errorf("%w: %s target %s", errSafetyRuleRejected, reason, reqAddr.Host)
+	}
+	if info := reqAddr.ResolveInfo; info != nil {
+		v4BadReason, v4Bad := limiter.CheckResolvedIP(info.IPv4)
+		v6BadReason, v6Bad := limiter.CheckResolvedIP(info.IPv6)
+		hasSafeV4 := len(info.IPv4) > 0 && !v4Bad
+		hasSafeV6 := len(info.IPv6) > 0 && !v6Bad
+		if v4Bad {
+			if !hasSafeV6 {
+				return fmt.Errorf("%w: %s resolved target %s (%s)", errSafetyRuleRejected, v4BadReason, reqAddr.Host, info.IPv4.String())
+			}
+			info.IPv4 = nil
+		}
+		if v6Bad {
+			if !hasSafeV4 {
+				return fmt.Errorf("%w: %s resolved target %s (%s)", errSafetyRuleRejected, v6BadReason, reqAddr.Host, info.IPv6.String())
+			}
+			info.IPv6 = nil
+		}
+	}
+	return nil
+}
+
+func (s *safeResolvedPluggableOutbound) TCP(reqAddr *outbounds.AddrEx) (net.Conn, error) {
+	if err := s.checkResolved("tcp", reqAddr); err != nil {
+		return nil, err
+	}
+	return s.next.TCP(reqAddr)
+}
+
+func (s *safeResolvedPluggableOutbound) UDP(reqAddr *outbounds.AddrEx) (outbounds.UDPConn, error) {
+	if err := s.checkResolved("udp", reqAddr); err != nil {
+		return nil, err
+	}
+	conn, err := s.next.UDP(reqAddr)
+	if err != nil || s.resolver == nil {
+		return conn, err
+	}
+	return &safeResolvedUDPConn{
+		UDPConn: conn,
+		// The resolver populates ResolveInfo on the same address passed to WriteTo.
+		resolver: s.resolver(&resolveOnlyOutbound{}),
+		guard:    s,
+	}, nil
+}
+
+type resolveOnlyOutbound struct {
+	outbounds.PluggableOutbound
+}
+
+func (*resolveOnlyOutbound) CheckUDP(*outbounds.AddrEx) error { return nil }
+
+type safeResolvedUDPConn struct {
+	outbounds.UDPConn
+	resolver outbounds.PluggableOutbound
+	guard    *safeResolvedPluggableOutbound
+}
+
+func (c *safeResolvedUDPConn) WriteTo(b []byte, addr *outbounds.AddrEx) (int, error) {
+	if addr.ResolveInfo == nil {
+		if err := c.resolver.CheckUDP(addr); err != nil {
+			return 0, err
+		}
+	}
+	if err := c.guard.checkResolved("udp", addr); err != nil {
+		return 0, err
+	}
+	return c.UDPConn.WriteTo(b, addr)
+}
+
+func (s *safeResolvedPluggableOutbound) CheckUDP(reqAddr *outbounds.AddrEx) error {
+	if err := s.checkResolved("udp", reqAddr); err != nil {
+		return err
+	}
+	return s.next.CheckUDP(reqAddr)
 }

@@ -156,12 +156,54 @@ func (s *Selector) AddUsers(p *AddUsersParams) (added int, err error) {
 	return t.(Core).AddUsers(p)
 }
 
+func (s *Selector) DelNodeWithTraffic(tag string) ([]panel.UserTraffic, error) {
+	t, ok := s.nodes.Load(tag)
+	if !ok {
+		return nil, fmt.Errorf("node %s not found", tag)
+	}
+	if retirer, ok := t.(NodeTrafficRetirer); ok {
+		traffic, err := retirer.DelNodeWithTraffic(tag)
+		if err == nil {
+			s.nodes.Delete(tag)
+		}
+		return traffic, err
+	}
+	traffic, err := s.DrainUserTraffic(tag, nil)
+	return traffic, errors.Join(err, s.DelNode(tag))
+}
+
 func (s *Selector) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
 	t, e := s.nodes.Load(tag)
 	if !e {
 		return nil, errors.New("the node is not have")
 	}
 	return t.(Core).GetUserTrafficSlice(tag, reset)
+}
+
+func (s *Selector) DrainUserTraffic(tag string, users []panel.UserInfo) ([]panel.UserTraffic, error) {
+	t, e := s.nodes.Load(tag)
+	if !e {
+		return nil, errors.New("the node is not have")
+	}
+	if drainer, ok := t.(TrafficDrainer); ok {
+		return drainer.DrainUserTraffic(tag, users)
+	}
+	if len(users) == 0 {
+		return t.(Core).GetUserTrafficSlice(tag, true)
+	}
+	return nil, nil
+}
+
+func (s *Selector) DelUsersWithTraffic(users []panel.UserInfo, tag string, info *panel.NodeInfo) ([]panel.UserTraffic, error) {
+	t, ok := s.nodes.Load(tag)
+	if !ok {
+		return nil, fmt.Errorf("node %s not found", tag)
+	}
+	if retirer, ok := t.(UserTrafficRetirer); ok {
+		return retirer.DelUsersWithTraffic(users, tag, info)
+	}
+	traffic, err := s.DrainUserTraffic(tag, users)
+	return traffic, errors.Join(err, t.(Core).DelUsers(users, tag, info))
 }
 
 func (s *Selector) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {

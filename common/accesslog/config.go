@@ -65,6 +65,7 @@ func (c Config) Prepare() (Config, error) {
 		q.Set("async_insert", "1")
 		q.Set("wait_for_async_insert", "1")
 		q.Set("wait_end_of_query", "1")
+		q.Set("input_format_skip_unknown_fields", "1")
 		u.RawQuery = q.Encode()
 	} else if u.RawQuery != "" {
 		return c, fmt.Errorf("ingest endpoint must not contain a query string")
@@ -92,18 +93,18 @@ func (c Config) Prepare() (Config, error) {
 		return c, fmt.Errorf("invalid access log password")
 	}
 	if c.QueueCapacity == 0 {
-		c.QueueCapacity = 256
+		c.QueueCapacity = 1024
 	}
 	if c.QueueMaxBytes == 0 {
-		c.QueueMaxBytes = 256 << 10
+		c.QueueMaxBytes = 1 << 20
 	}
 	if c.BatchSize == 0 {
-		c.BatchSize = 64
+		c.BatchSize = 128
 	}
 	if c.BatchMaxBytes == 0 {
 		c.BatchMaxBytes = 64 << 10
 	}
-	if c.QueueCapacity < 1 || c.QueueCapacity > 8192 || c.QueueMaxBytes < 4096 || c.QueueMaxBytes > 8<<20 || c.BatchSize < 1 || c.BatchSize > 512 || c.BatchMaxBytes < 4096 || c.BatchMaxBytes > 64<<10 {
+	if c.QueueCapacity < 1 || c.QueueCapacity > 16384 || c.QueueMaxBytes < 4096 || c.QueueMaxBytes > 16<<20 || c.BatchSize < 1 || c.BatchSize > 1024 || c.BatchMaxBytes < 4096 || c.BatchMaxBytes > 256<<10 {
 		return c, fmt.Errorf("access log queue/batch limits out of range")
 	}
 	if c.FlushInterval == "" {

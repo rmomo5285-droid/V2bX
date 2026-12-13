@@ -5,6 +5,7 @@ package limiter_test
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/InazumaV/V2bX/core"
 	_ "github.com/InazumaV/V2bX/core/imports"
+	"github.com/InazumaV/V2bX/internal/testaccesslog"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/InazumaV/V2bX/node"
 	hyclient "github.com/apernet/hysteria/core/v2/client"
@@ -93,7 +96,12 @@ type proxyFixture struct {
 	port                    int
 }
 
-func startProxyFixture(t *testing.T, kind, target string) *proxyFixture {
+type proxyBillingFixture struct {
+	revoked atomic.Bool
+	reports chan map[int][2]int64
+}
+
+func startProxyFixture(t *testing.T, kind, target string, billing ...*proxyBillingFixture) *proxyFixture {
 	t.Helper()
 	proto := "vless"
 	if kind == "hysteria2" {
@@ -106,12 +114,30 @@ func startProxyFixture(t *testing.T, kind, target string) *proxyFixture {
 	port := reserve.Addr().(*net.TCPAddr).Port
 	reserve.Close()
 	const uuid = "00112233-4455-6677-8899-aabbccddeeff"
+	interval := 3600
+	reportMin := int64(0)
+	if len(billing) > 0 {
+		interval = 1
+		reportMin = 100
+	}
 	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/config"):
-			fmt.Fprintf(w, `{"server_port":%d,"network":"tcp","tls":0,"base_config":{"pull_interval":3600,"push_interval":3600}}`, port)
+			fmt.Fprintf(w, `{"server_port":%d,"network":"tcp","tls":0,"base_config":{"pull_interval":%d,"push_interval":%d}}`, port, interval, interval)
 		case strings.HasSuffix(r.URL.Path, "/user"):
-			fmt.Fprintf(w, `{"users":[{"id":7,"uuid":%q}]}`, uuid)
+			if len(billing) > 0 && billing[0].revoked.Load() {
+				fmt.Fprint(w, `{"users":[]}`)
+			} else {
+				fmt.Fprintf(w, `{"users":[{"id":7,"uuid":%q}]}`, uuid)
+			}
+		case strings.HasSuffix(r.URL.Path, "/push") && len(billing) > 0:
+			var report map[int][2]int64
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			billing[0].reports <- report
+			fmt.Fprint(w, `{"data":true}`)
 		case strings.HasSuffix(r.URL.Path, "/alivelist"):
 			fmt.Fprint(w, `{"alive":{}}`)
 		default:
@@ -152,12 +178,86 @@ func startProxyFixture(t *testing.T, kind, target string) *proxyFixture {
 		cert.KeyFile = filepath.Join(t.TempDir(), "key.pem")
 	}
 	tag := "test-" + kind
-	controller := node.NewController(backend, api, &conf.Options{Name: tag, ListenIP: "127.0.0.1", SendIP: "0.0.0.0", Core: kind, XrayOptions: &conf.XrayOptions{DisableSniffing: true}, SingOptions: &conf.SingOptions{}, CertConfig: cert})
+	controller := node.NewController(backend, api, &conf.Options{Name: tag, ListenIP: "127.0.0.1", SendIP: "0.0.0.0", Core: kind, ReportMinTraffic: reportMin, XrayOptions: &conf.XrayOptions{DisableSniffing: true}, SingOptions: &conf.SingOptions{}, CertConfig: cert})
 	if err := controller.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = controller.Close() })
 	return &proxyFixture{backend: backend, controller: controller, tag: tag, kind: kind, uuid: uuid, target: target, port: port, shutdown: func() { _ = controller.Close(); closeCore(); apiServer.Close() }}
+}
+
+func TestThreeCoreProxyAsymmetricTailBilling(t *testing.T) {
+	limiter.Init()
+	defer limiter.AllowLoopbackForTest()()
+	const uploadBytes, downloadBytes = 331, 1777
+	want := [2]int64{uploadBytes, downloadBytes}
+	for _, kind := range []string{"xray", "sing", "hysteria2"} {
+		for _, edge := range []string{"shutdown", "user-revocation"} {
+			t.Run(kind+"/"+edge, func(t *testing.T) {
+				events := testaccesslog.Start(t)
+				target, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { target.Close() })
+				targetIO := make(chan error, 1)
+				go func() {
+					conn, err := target.Accept()
+					if err != nil {
+						targetIO <- err
+						return
+					}
+					defer conn.Close()
+					_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+					_, err = io.ReadFull(conn, make([]byte, uploadBytes))
+					if err == nil {
+						_, err = conn.Write(bytes.Repeat([]byte("d"), downloadBytes))
+					}
+					targetIO <- err
+					_, _ = io.Copy(io.Discard, conn)
+				}()
+				billing := &proxyBillingFixture{reports: make(chan map[int][2]int64, 8)}
+				f := startProxyFixture(t, kind, target.Addr().String(), billing)
+				conn, err := f.dial()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { conn.Close() })
+				_ = conn.SetDeadline(time.Now().Add(6 * time.Second))
+				if _, err := conn.Write(bytes.Repeat([]byte("u"), uploadBytes)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.ReadFull(conn, make([]byte, downloadBytes)); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-targetIO; err != nil {
+					t.Fatal(err)
+				}
+				if edge == "shutdown" {
+					if err := f.controller.Close(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					billing.revoked.Store(true)
+				}
+				_ = conn.Close()
+				select {
+				case report := <-billing.reports:
+					if len(report) != 1 || report[7] != want {
+						t.Fatalf("expected UID 7 bytes %v, got %v", want, report)
+					}
+				case <-time.After(6 * time.Second):
+					t.Fatal("no tail traffic posted to Xboard fixture")
+				}
+				event := testaccesslog.Next(t, events)
+				if event.UserID != 7 || event.Action != "allow" || event.TrafficTracked != 1 ||
+					event.UploadBytes != uploadBytes || event.DownloadBytes != downloadBytes {
+					t.Fatalf("unexpected flow audit record: %+v", event)
+				}
+				t.Logf("received exact shutdown or revocation billing and flow audit: %d up, %d down", uploadBytes, downloadBytes)
+			})
+		}
+	}
 }
 
 func (f *proxyFixture) dial() (net.Conn, error) {

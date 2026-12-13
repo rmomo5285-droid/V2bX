@@ -77,6 +77,15 @@ func (c *TrafficCounter) Reset(uuid string) {
 	}
 }
 
+// Take removes a retired user's storage and returns its remaining bytes.
+func (c *TrafficCounter) Take(uuid string) (up, down int64) {
+	storage, ok := c.Counters.LoadAndDelete(uuid)
+	if !ok {
+		return 0, 0
+	}
+	return storage.(*TrafficStorage).Read(true)
+}
+
 func (c *TrafficCounter) Delete(uuid string) {
 	c.Counters.Delete(uuid)
 }

@@ -1,6 +1,9 @@
 package limiter
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestCheckSafetyDestination(t *testing.T) {
 	tests := []struct {
@@ -11,6 +14,11 @@ func TestCheckSafetyDestination(t *testing.T) {
 	}{
 		{name: "private IPv4", network: "tcp", destination: "10.0.0.1:443", reject: true},
 		{name: "shared IPv4", network: "udp", destination: "100.64.0.1:53", reject: true},
+		{name: "aliyun metadata IPv4", network: "tcp", destination: "100.100.100.200:80", reject: true},
+		{name: "cloud link-local metadata IPv4", network: "tcp", destination: "169.254.169.254:80", reject: true},
+		{name: "gcp metadata domain", network: "tcp", destination: "metadata.google.internal:80", reject: true},
+		{name: "short metadata domain", network: "tcp", destination: "metadata:80", reject: true},
+		{name: "aws instance-data domain", network: "tcp", destination: "instance-data:80", reject: true},
 		{name: "documentation IPv4", network: "tcp", destination: "203.0.113.2:80", reject: true},
 		{name: "unassigned protocol IPv4", network: "tcp", destination: "192.0.0.11:443", reject: true},
 		{name: "IPv4 mapped loopback", network: "tcp", destination: "[::ffff:127.0.0.1]:80", reject: true},
@@ -33,5 +41,13 @@ func TestCheckSafetyDestination(t *testing.T) {
 				t.Fatalf("CheckSafetyDestination(%q, %q) rejected=%v, want %v", test.network, test.destination, rejected, test.reject)
 			}
 		})
+	}
+	for _, rawIP := range []string{"169.254.169.254", "100.100.100.200", "127.0.0.1", "10.0.0.5", "fd00::1"} {
+		if _, reject := CheckResolvedIP(net.ParseIP(rawIP)); !reject {
+			t.Fatalf("CheckResolvedIP(%s) did not reject unsafe resolved address", rawIP)
+		}
+	}
+	if _, reject := CheckResolvedIP(net.ParseIP("1.1.1.1")); reject {
+		t.Fatal("CheckResolvedIP rejected public IPv4")
 	}
 }

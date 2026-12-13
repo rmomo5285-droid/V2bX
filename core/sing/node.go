@@ -3,6 +3,7 @@ package sing
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -10,9 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"encoding/json"
-
 	"github.com/InazumaV/V2bX/api/panel"
+	"github.com/InazumaV/V2bX/common/format"
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/sagernet/sing-box/option"
 	F "github.com/sagernet/sing/common/format"
@@ -441,6 +441,26 @@ func (b *Sing) AddNode(tag string, info *panel.NodeInfo, config *conf.Options) e
 		return fmt.Errorf("add inbound error: %s", err)
 	}
 	return nil
+}
+
+func (b *Sing) DelNodeWithTraffic(tag string) ([]panel.UserTraffic, error) {
+	if err := b.DelNode(tag); err != nil {
+		return nil, err
+	}
+	b.users.mapLock.Lock()
+	defer b.users.mapLock.Unlock()
+	for _, user := range b.hookServer.trackedNodeUsers(tag) {
+		b.hookServer.closeUserFlows(user)
+	}
+	traffic, err := b.drainUserTrafficLocked(tag, nil)
+	for user := range b.users.uidMap {
+		if strings.HasPrefix(user, format.UserTag(tag, "")) {
+			delete(b.users.uidMap, user)
+		}
+	}
+	b.hookServer.counter.Delete(tag)
+	delete(b.nodeReportMinTrafficBytes, tag)
+	return traffic, err
 }
 
 func (b *Sing) DelNode(tag string) error {

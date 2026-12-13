@@ -44,18 +44,22 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 		}
 	}
 	streamUsers := &hy2StreamUsers{}
+	evLogger := &serverLogger{
+		Tag:         tag,
+		logger:      h.Logger,
+		streamUsers: streamUsers,
+	}
 	n := Hysteria2node{
-		Tag:    tag,
-		Logger: h.Logger,
-		EventLogger: &serverLogger{
-			Tag:    tag,
-			logger: h.Logger,
-		},
+		Tag:         tag,
+		Logger:      h.Logger,
+		EventLogger: evLogger,
 		TrafficLogger: &HookServer{
+			auth:                  h.Auth,
 			Tag:                   tag,
 			logger:                h.Logger,
 			ReportMinTrafficBytes: config.ReportMinTraffic * 1024,
 			StreamUsers:           streamUsers,
+			EventLogger:           evLogger,
 		},
 	}
 
@@ -93,21 +97,27 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 }
 
 func (h *Hysteria2) DelNode(tag string) error {
+	_, err := h.DelNodeWithTraffic(tag)
+	return err
+}
+
+func (h *Hysteria2) DelNodeWithTraffic(tag string) ([]panel.UserTraffic, error) {
 	h.nodesMu.Lock()
 	node, ok := h.Hy2nodes[tag]
 	if !ok {
 		h.nodesMu.Unlock()
-		return fmt.Errorf("native Hysteria2 node %s not found", tag)
+		return nil, fmt.Errorf("native Hysteria2 node %s not found", tag)
 	}
 	err := node.Hy2server.Close()
 	if err != nil {
 		h.nodesMu.Unlock()
-		return err
+		return nil, err
 	}
 	delete(h.Hy2nodes, tag)
 	h.nodesMu.Unlock()
 	h.Auth.mutex.Lock()
+	defer h.Auth.mutex.Unlock()
+	traffic := h.drainNodeTraffic(tag, nil, node)
 	delete(h.Auth.usersMap, tag)
-	h.Auth.mutex.Unlock()
-	return nil
+	return traffic, nil
 }

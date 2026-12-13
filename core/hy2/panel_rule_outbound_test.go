@@ -10,6 +10,7 @@ import (
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
+	"github.com/apernet/hysteria/extras/v2/outbounds"
 )
 
 type outboundStub struct {
@@ -214,5 +215,60 @@ func TestPanelRuleOutboundPreservesIPv6Host(t *testing.T) {
 	}
 	if !errors.Is(err, errPanelRuleRejected) {
 		t.Fatalf("expected IPv6 panel rejection, got %v", err)
+	}
+}
+
+type pluggableStub struct {
+	called bool
+}
+
+func (p *pluggableStub) TCP(*outbounds.AddrEx) (net.Conn, error) {
+	p.called = true
+	left, right := net.Pipe()
+	_ = right.Close()
+	return left, nil
+}
+func (p *pluggableStub) UDP(*outbounds.AddrEx) (outbounds.UDPConn, error) {
+	p.called = true
+	return nil, nil
+}
+func (p *pluggableStub) CheckUDP(*outbounds.AddrEx) error {
+	p.called = true
+	return nil
+}
+
+func TestSafeResolvedPluggableOutboundBlocksDNSRebindingToMetadataAndPrivateIP(t *testing.T) {
+	inner := &pluggableStub{}
+	safe := &safeResolvedPluggableOutbound{next: inner}
+
+	for _, ip := range []string{"169.254.169.254", "100.100.100.200", "127.0.0.1", "10.1.2.3"} {
+		addr := &outbounds.AddrEx{
+			Host:        "rebind.attacker.example",
+			Port:        80,
+			ResolveInfo: &outbounds.ResolveInfo{IPv4: net.ParseIP(ip)},
+		}
+		if _, err := safe.TCP(addr); !errors.Is(err, errSafetyRuleRejected) {
+			t.Fatalf("resolved private IP %s was not rejected on TCP: %v", ip, err)
+		}
+		if err := safe.CheckUDP(addr); !errors.Is(err, errSafetyRuleRejected) {
+			t.Fatalf("resolved private IP %s was not rejected on UDP: %v", ip, err)
+		}
+	}
+	if inner.called {
+		t.Fatal("DNS-rebound private IP reached inner outbound dialer")
+	}
+
+	pub := &outbounds.AddrEx{
+		Host:        "public.example.com",
+		Port:        443,
+		ResolveInfo: &outbounds.ResolveInfo{IPv4: net.ParseIP("93.184.216.34"), IPv6: net.ParseIP("::1")},
+	}
+	conn, err := safe.TCP(pub)
+	if err != nil {
+		t.Fatalf("public resolved IPv4 with placeholder ::1 AAAA should strip IPv6 and succeed: %v", err)
+	}
+	_ = conn.Close()
+	if pub.ResolveInfo.IPv6 != nil {
+		t.Fatalf("expected unsafe IPv6 to be stripped from dual-stack ResolveInfo, got %v", pub.ResolveInfo.IPv6)
 	}
 }

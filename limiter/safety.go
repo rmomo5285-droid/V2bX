@@ -1,8 +1,11 @@
 package limiter
 
 import (
+	"fmt"
+	"net"
 	"net/netip"
 	"strings"
+	"syscall"
 )
 
 var unsafeDestinationPrefixes = []netip.Prefix{
@@ -56,11 +59,24 @@ func CheckSafetyDestination(network, destination string) (string, bool) {
 
 func isUnsafeDestinationHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == "localhost" || host == "localhost.localdomain" {
+	switch host {
+	case "localhost", "localhost.localdomain", "metadata", "metadata.google.internal", "metadata.goog", "instance-data":
+		return true
+	}
+	if strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".metadata.google.internal") {
 		return true
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
+		return false
+	}
+	return IsUnsafeAddr(addr)
+}
+
+// IsUnsafeAddr reports whether a resolved IP address falls within local,
+// private, link-local, CGNAT/cloud-metadata, or special-use ranges.
+func IsUnsafeAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return false
 	}
 	addr = addr.Unmap()
@@ -75,4 +91,44 @@ func isUnsafeDestinationHost(host string) bool {
 		}
 	}
 	return false
+}
+
+// CheckResolvedIP validates a post-DNS-resolution IP before dialing so domains
+// resolving to cloud metadata (169.254.169.254, 100.100.100.200) or private LANs
+// cannot bypass hostname-level checks.
+func CheckResolvedIP(ip net.IP) (string, bool) {
+	if len(ip) == 0 {
+		return "", false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return "", false
+	}
+	if IsUnsafeAddr(addr) {
+		return "private_or_special_ip", true
+	}
+	return "", false
+}
+
+type DestinationSafetyError struct {
+	Reason string
+	Target string
+}
+
+func (e *DestinationSafetyError) Error() string {
+	return fmt.Sprintf("destination rejected by node safety rule: %s (%s)", e.Reason, e.Target)
+}
+
+// SafeDialControl can be attached to outbound net.Dialer.Control callbacks.
+// Go invokes Control after DNS resolution with the literal "ip:port" remote
+// address and before sending the first SYN or UDP packet.
+func SafeDialControl(network, address string, _ syscall.RawConn) error {
+	proto := "tcp"
+	if strings.HasPrefix(strings.ToLower(network), "udp") {
+		proto = "udp"
+	}
+	if reason, reject := CheckSafetyDestination(proto, address); reject {
+		return &DestinationSafetyError{Reason: reason, Target: address}
+	}
+	return nil
 }
