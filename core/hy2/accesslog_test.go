@@ -76,12 +76,13 @@ func TestNativeHy2AccessUploadAndConnectionLifetime(t *testing.T) {
 	logger.Connect(addr, id1, 0)
 	defer logger.Disconnect(addr, id1, nil)
 	hook.TraceStream(stream, st)
-	// Closing an existing stream after revocation still emits its original UID.
+	// Closing an existing stream after user revocation or node limiter teardown still emits its original UID/NodeID.
 	l.UserLimitInfo.Delete("hy-report|u")
+	limiter.DeleteLimiter("hy-report")
 	hook.UntraceStream(stream)
 	revokedEvent := testaccesslog.Next(t, events)
-	if revokedEvent.UserID != 42 || revokedEvent.UploadBytes != 8192 || revokedEvent.DownloadBytes != 2048 {
-		t.Fatalf("wrong hy2 TCP event after revocation: %+v", revokedEvent)
+	if revokedEvent.UserID != 42 || revokedEvent.NodeID != 3 || revokedEvent.UploadBytes != 8192 || revokedEvent.DownloadBytes != 2048 {
+		t.Fatalf("wrong hy2 TCP event after revocation/teardown: %+v", revokedEvent)
 	}
 }
 
