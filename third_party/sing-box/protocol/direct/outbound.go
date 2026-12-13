@@ -27,6 +27,27 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.DirectOutboundOptions](registry, C.TypeDirect, NewOutbound)
 }
 
+// CheckUserResolvedAddr is an optional safety hook invoked for user inbound
+// flows before sending UDP/TCP packets to resolved destination IPs.
+var CheckUserResolvedAddr func(addr netip.Addr) error
+
+func checkInboundResolvedAddrs(metadata *adapter.InboundContext, destination M.Socksaddr, addrs []netip.Addr) error {
+	if CheckUserResolvedAddr == nil || metadata == nil || metadata.Inbound == "" {
+		return nil
+	}
+	if destination.Addr.IsValid() {
+		if err := CheckUserResolvedAddr(destination.Addr); err != nil {
+			return err
+		}
+	}
+	for _, addr := range addrs {
+		if err := CheckUserResolvedAddr(addr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var (
 	_ N.ParallelDialer             = (*Outbound)(nil)
 	_ dialer.ParallelNetworkDialer = (*Outbound)(nil)
@@ -117,6 +138,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		return nil, err
 	}
 	return h.loopBack.NewConn(conn), nil*/
+	if err := checkInboundResolvedAddrs(metadata, destination, nil); err != nil {
+		return nil, err
+	}
 	return h.dialer.DialContext(ctx, network, destination)
 }
 
@@ -139,6 +163,9 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 		h.logger.InfoContext(ctx, "outbound packet connection")
 	} else {
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	}
+	if err := checkInboundResolvedAddrs(metadata, destination, nil); err != nil {
+		return nil, err
 	}
 	conn, err := h.dialer.ListenPacket(ctx, destination)
 	if err != nil {
@@ -179,6 +206,9 @@ func (h *Outbound) DialParallel(ctx context.Context, network string, destination
 	case N.NetworkUDP:
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := checkInboundResolvedAddrs(metadata, destination, destinationAddresses); err != nil {
+		return nil, err
+	}
 	return dialer.DialParallelNetwork(ctx, h.dialer, network, destination, destinationAddresses, len(destinationAddresses) > 0 && destinationAddresses[0].Is6(), nil, nil, nil, h.fallbackDelay)
 }
 
@@ -199,6 +229,9 @@ func (h *Outbound) DialParallelNetwork(ctx context.Context, network string, dest
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
 	case N.NetworkUDP:
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	}
+	if err := checkInboundResolvedAddrs(metadata, destination, destinationAddresses); err != nil {
+		return nil, err
 	}
 	return dialer.DialParallelNetwork(ctx, h.dialer, network, destination, destinationAddresses, len(destinationAddresses) > 0 && destinationAddresses[0].Is6(), networkStrategy, networkType, fallbackNetworkType, fallbackDelay)
 }
@@ -221,6 +254,9 @@ func (h *Outbound) ListenSerialNetworkPacket(ctx context.Context, destination M.
 		h.logger.InfoContext(ctx, "outbound packet connection")
 	} else {
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	}
+	if err := checkInboundResolvedAddrs(metadata, destination, destinationAddresses); err != nil {
+		return nil, netip.Addr{}, err
 	}
 	conn, newDestination, err := dialer.ListenSerialNetworkPacket(ctx, h.dialer, destination, destinationAddresses, networkStrategy, networkType, fallbackNetworkType, fallbackDelay)
 	if err != nil {

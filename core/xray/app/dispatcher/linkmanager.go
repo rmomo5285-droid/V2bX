@@ -1,54 +1,127 @@
 package dispatcher
 
 import (
-	sync "sync"
+	"context"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport"
 )
 
-type ManagedWriter struct {
-	writer  buf.Writer
+type trackedLink struct {
+	ctx     context.Context
+	stop    context.CancelFunc
+	unblock func()
+	done    chan struct{}
 	manager *LinkManager
 }
 
-func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	return w.writer.WriteMultiBuffer(mb)
+func (f *trackedLink) finish() {
+	f.stop()
+	f.manager.mu.Lock()
+	delete(f.manager.links, f)
+	close(f.done)
+	f.manager.mu.Unlock()
 }
 
-func (w *ManagedWriter) Close() error {
-	w.manager.RemoveWriter(w)
-	return common.Close(w.writer)
+func (f *trackedLink) finishAfter(stats *xrayConnStats) {
+	if stats.linkDone == nil {
+		f.finish()
+		return
+	}
+	select {
+	case <-stats.linkDone:
+		f.finish()
+	default:
+		go func() {
+			<-stats.linkDone
+			f.finish()
+		}()
+	}
 }
 
-func (w *ManagedWriter) Interrupt() { _ = w.Close() }
-
+// LinkManager owns the direct and mux dispatches for one authenticated user.
 type LinkManager struct {
-	links map[*ManagedWriter]buf.Reader
-	mu    sync.Mutex
+	mu      sync.Mutex
+	retired bool
+	links   map[*trackedLink]struct{}
 }
 
-func (m *LinkManager) AddLink(writer *ManagedWriter, reader buf.Reader) {
+func (m *LinkManager) add(ctx context.Context, link transport.Link) *trackedLink {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.links[writer] = reader
+	if m.retired {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	inbound := session.InboundFromContext(ctx)
+	flow := &trackedLink{
+		ctx: ctx, stop: cancel, done: make(chan struct{}), manager: m,
+		unblock: func() {
+			// Splice is copying between raw sockets and can ignore pipe closure.
+			if inbound != nil && inbound.Conn != nil {
+				_ = inbound.Conn.Close()
+			}
+			common.Interrupt(link.Reader)
+			common.Interrupt(link.Writer)
+		},
+	}
+	if m.links == nil {
+		m.links = make(map[*trackedLink]struct{})
+	}
+	m.links[flow] = struct{}{}
+	return flow
 }
 
-func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
+func (m *LinkManager) CloseAll(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.links, writer)
-}
-
-func (m *LinkManager) CloseAll() {
-	m.mu.Lock()
-	links := make(map[*ManagedWriter]buf.Reader, len(m.links))
-	for w, r := range m.links {
-		links[w] = r
+	m.retired = true
+	links := make([]*trackedLink, 0, len(m.links))
+	for flow := range m.links {
+		links = append(links, flow)
 	}
 	m.mu.Unlock()
-	for w, r := range links {
-		common.Close(w)
-		common.Interrupt(r)
+	for _, flow := range links {
+		flow.stop()
+		flow.unblock()
 	}
+	for _, flow := range links {
+		select {
+		case <-flow.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (d *DefaultDispatcher) ActivateUser(email string) {
+	value, _ := d.LinkManagers.LoadOrStore(email, &LinkManager{})
+	manager := value.(*LinkManager)
+	manager.mu.Lock()
+	manager.retired = false
+	manager.mu.Unlock()
+}
+
+// RetireUser stops new dispatches and waits for active outbound copies to
+// deposit their last counter increments before the caller drains the balance.
+func (d *DefaultDispatcher) RetireUser(ctx context.Context, email string) error {
+	value, ok := d.LinkManagers.Load(email)
+	if !ok {
+		return nil
+	}
+	manager := value.(*LinkManager)
+	if err := manager.CloseAll(ctx); err != nil {
+		return err
+	}
+	d.LinkManagers.CompareAndDelete(email, manager)
+	return nil
+}
+
+func (d *DefaultDispatcher) trackUserLink(ctx context.Context, email string, link *transport.Link) *trackedLink {
+	if value, ok := d.LinkManagers.Load(email); ok {
+		return value.(*LinkManager).add(ctx, *link)
+	}
+	return nil
 }

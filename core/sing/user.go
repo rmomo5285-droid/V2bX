@@ -3,6 +3,7 @@ package sing
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/counter"
@@ -175,11 +176,63 @@ func (b *Sing) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 	return nil, nil
 }
 
+func (b *Sing) DrainUserTraffic(tag string, users []panel.UserInfo) ([]panel.UserTraffic, error) {
+	b.users.mapLock.RLock()
+	defer b.users.mapLock.RUnlock()
+	return b.drainUserTrafficLocked(tag, users)
+}
+
+func (b *Sing) drainUserTrafficLocked(tag string, users []panel.UserInfo) ([]panel.UserTraffic, error) {
+	v, ok := b.hookServer.counter.Load(tag)
+	if !ok {
+		return nil, nil
+	}
+	c := v.(*counter.TrafficCounter)
+	var filter map[string]struct{}
+	if len(users) > 0 {
+		filter = make(map[string]struct{}, len(users))
+		for i := range users {
+			filter[users[i].Uuid] = struct{}{}
+		}
+	}
+	trafficSlice := make([]panel.UserTraffic, 0)
+	c.Counters.Range(func(key, value interface{}) bool {
+		uuid := key.(string)
+		if filter != nil {
+			if _, match := filter[uuid]; !match {
+				return true
+			}
+		}
+		uid := b.users.uidMap[format.UserTag(tag, uuid)]
+		if uid == 0 {
+			return true
+		}
+		up, down := value.(*counter.TrafficStorage).Read(true)
+		if up+down > 0 {
+			trafficSlice = append(trafficSlice, panel.UserTraffic{
+				UID:      uid,
+				Upload:   up,
+				Download: down,
+			})
+		}
+		return true
+	})
+	if len(trafficSlice) == 0 {
+		return nil, nil
+	}
+	return trafficSlice, nil
+}
+
 type UserDeleter interface {
 	DelUsers(uuid []string) error
 }
 
 func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {
+	_, err := b.DelUsersWithTraffic(users, tag, info)
+	return err
+}
+
+func (b *Sing) DelUsersWithTraffic(users []panel.UserInfo, tag string, info *panel.NodeInfo) ([]panel.UserTraffic, error) {
 	var del UserDeleter
 	if i, found := b.box.Inbound().Get(tag); found {
 		switch info.Type {
@@ -201,22 +254,31 @@ func (b *Sing) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo
 			del = i.(*anytls.Inbound)
 		}
 	} else {
-		return errors.New("the inbound not found")
+		return nil, errors.New("the inbound not found")
+	}
+	if del == nil {
+		return nil, fmt.Errorf("node type %q does not support user removal", info.Type)
 	}
 	uuids := make([]string, len(users))
+	for i, user := range users {
+		uuids[i] = user.Uuid
+	}
 	b.users.mapLock.Lock()
 	defer b.users.mapLock.Unlock()
-	for i := range users {
+	if err := del.DelUsers(uuids); err != nil {
+		return nil, err
+	}
+	var traffic []panel.UserTraffic
+	for _, user := range users {
+		key := format.UserTag(tag, user.Uuid)
+		b.hookServer.closeUserFlows(key)
 		if v, ok := b.hookServer.counter.Load(tag); ok {
-			c := v.(*counter.TrafficCounter)
-			c.Delete(users[i].Uuid)
+			up, down := v.(*counter.TrafficCounter).Take(user.Uuid)
+			if uid := b.users.uidMap[key]; uid > 0 && up+down > 0 {
+				traffic = append(traffic, panel.UserTraffic{UID: uid, Upload: up, Download: down})
+			}
 		}
-		delete(b.users.uidMap, format.UserTag(tag, users[i].Uuid))
-		uuids[i] = users[i].Uuid
+		delete(b.users.uidMap, key)
 	}
-	err := del.DelUsers(uuids)
-	if err != nil {
-		return err
-	}
-	return nil
+	return traffic, nil
 }

@@ -20,17 +20,68 @@ import (
 )
 
 type Event struct {
-	Time     string `json:"time"`
-	Network  string `json:"network"`
-	NodeID   int    `json:"node_id"`
-	UserID   int    `json:"user_id"`
-	UserIP   string `json:"user_ip"`
-	Host     string `json:"host"`
-	DestIP   string `json:"dest_ip"`
-	DestPort uint16 `json:"dest_port"`
+	StartedAt      string `json:"started_at,omitempty"`
+	Time           string `json:"time"`
+	Network        string `json:"network"`
+	NodeID         int    `json:"node_id"`
+	UserID         int    `json:"user_id"`
+	UserIP         string `json:"user_ip"`
+	Host           string `json:"host"`
+	DestIP         string `json:"dest_ip"`
+	DestPort       uint16 `json:"dest_port"`
+	Action         string `json:"action"`
+	RejectReason   string `json:"reject_reason"`
+	SniffProtocol  string `json:"sniff_protocol"`
+	OutboundTag    string `json:"outbound_tag"`
+	CoreType       string `json:"core_type"`
+	UploadBytes    uint64 `json:"upload_bytes"`
+	DownloadBytes  uint64 `json:"download_bytes"`
+	DurationMs     uint32 `json:"duration_ms"`
+	TrafficTracked uint8  `json:"traffic_tracked"`
+	UDPTargets     uint16 `json:"udp_targets"`
+}
+
+// Details supplies optional connection lifecycle, policy, and routing fields.
+type Details struct {
+	StartTime      time.Time
+	OrigDestIP     string
+	Action         string
+	RejectReason   string
+	SniffProtocol  string
+	OutboundTag    string
+	CoreType       string
+	UploadBytes    uint64
+	DownloadBytes  uint64
+	DurationMs     uint32
+	TrafficTracked bool
+	UDPTargets     uint16
+}
+
+func sanitizeToken(raw string, maxLen int) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) > maxLen {
+		s = s[:maxLen]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, ch := range s {
+		if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_' || ch == '.' || ch == ':' || ch == '/' || ch == '+' {
+			b.WriteRune(ch)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }
 
 func NewEvent(nodeID, uid int, source, network, target string) (Event, bool) {
+	return NewDetailedEvent(nodeID, uid, source, network, target, Details{})
+}
+
+func NewDetailedEvent(nodeID, uid int, source, network, target string, d Details) (Event, bool) {
 	if uid <= 0 || nodeID <= 0 || int64(nodeID) > 2147483647 || network != "tcp" && network != "udp" || len(target) > 320 {
 		return Event{}, false
 	}
@@ -60,9 +111,58 @@ func NewEvent(nodeID, uid int, source, network, target string) (Event, bool) {
 				return Event{}, false
 			}
 		}
+		if d.OrigDestIP != "" {
+			if origAddr, origErr := netip.ParseAddr(strings.Trim(d.OrigDestIP, "[]")); origErr == nil {
+				destIP = origAddr.Unmap().String()
+			}
+		}
 	}
-	return Event{Time: time.Now().UTC().Format("2006-01-02 15:04:05"), Network: network, NodeID: nodeID, UserID: uid,
-		UserIP: ip.Unmap().String(), Host: strings.Clone(host), DestIP: destIP, DestPort: uint16(port)}, true
+	ts := time.Now().UTC()
+	durationMs := d.DurationMs
+	var startedAt string
+	if !d.StartTime.IsZero() {
+		startedAt = d.StartTime.UTC().Format("2006-01-02 15:04:05")
+		if durationMs == 0 {
+			if elapsed := time.Since(d.StartTime).Milliseconds(); elapsed > 0 {
+				if elapsed > 4294967295 {
+					durationMs = 4294967295
+				} else {
+					durationMs = uint32(elapsed)
+				}
+			}
+		}
+	}
+	action := strings.ToLower(strings.TrimSpace(d.Action))
+	switch action {
+	case "allow", "reject", "error":
+	default:
+		action = "unknown"
+	}
+	var tracked uint8
+	if d.TrafficTracked {
+		tracked = 1
+	}
+	return Event{
+		StartedAt:      startedAt,
+		Time:           ts.Format("2006-01-02 15:04:05"),
+		Network:        network,
+		NodeID:         nodeID,
+		UserID:         uid,
+		UserIP:         ip.Unmap().String(),
+		Host:           strings.Clone(host),
+		DestIP:         destIP,
+		DestPort:       uint16(port),
+		Action:         action,
+		RejectReason:   sanitizeToken(strings.ToLower(d.RejectReason), 64),
+		SniffProtocol:  sanitizeToken(strings.ToLower(d.SniffProtocol), 32),
+		OutboundTag:    sanitizeToken(d.OutboundTag, 64),
+		CoreType:       sanitizeToken(strings.ToLower(d.CoreType), 16),
+		UploadBytes:    d.UploadBytes,
+		DownloadBytes:  d.DownloadBytes,
+		DurationMs:     durationMs,
+		TrafficTracked: tracked,
+		UDPTargets:     d.UDPTargets,
+	}, true
 }
 
 type Stats struct {
@@ -141,7 +241,8 @@ func newReporter(cfg Config, statusPath string) *Reporter {
 }
 
 func eventBytes(e Event) int {
-	return 128 + len(e.Time) + len(e.Network) + len(e.UserIP) + len(e.Host) + len(e.DestIP)
+	return 192 + len(e.Time) + len(e.Network) + len(e.UserIP) + len(e.Host) + len(e.DestIP) +
+		len(e.StartedAt) + len(e.Action) + len(e.RejectReason) + len(e.SniffProtocol) + len(e.OutboundTag) + len(e.CoreType)
 }
 
 // Try never waits for network I/O. Limits include both queue count and bytes.
@@ -149,7 +250,7 @@ func (r *Reporter) Try(e Event) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	size := eventBytes(e)
-	if r.closed || size > 1024 || r.stats.QueuedBytes+size > r.cfg.QueueMaxBytes {
+	if r.closed || size > 2048 || r.stats.QueuedBytes+size > r.cfg.QueueMaxBytes {
 		r.stats.Dropped++
 		return false
 	}
@@ -220,6 +321,10 @@ func (r *Reporter) run() {
 	status := time.NewTicker(30 * time.Second)
 	defer status.Stop()
 	batch := make([]byte, 0, r.cfg.BatchMaxBytes)
+	var lineBuf bytes.Buffer
+	lineBuf.Grow(512)
+	enc := json.NewEncoder(&lineBuf)
+	enc.SetEscapeHTML(false)
 	count := 0
 	flush := func() {
 		if count == 0 {
@@ -234,12 +339,13 @@ func (r *Reporter) run() {
 		r.mu.Lock()
 		r.stats.QueuedBytes -= eventBytes(e)
 		r.mu.Unlock()
-		line, _ := json.Marshal(e)
-		if len(batch)+len(line)+1 > r.cfg.BatchMaxBytes {
+		lineBuf.Reset()
+		_ = enc.Encode(e)
+		line := lineBuf.Bytes() // already ends with '\n'
+		if len(batch)+len(line) > r.cfg.BatchMaxBytes {
 			flush()
 		}
 		batch = append(batch, line...)
-		batch = append(batch, '\n')
 		count++
 		if count >= r.cfg.BatchSize {
 			flush()

@@ -68,14 +68,18 @@ func (d *DeviceLease) Close() {
 }
 
 func (l *Limiter) RecordAccess(user, source, network, target string) {
-	if !accesslog.Enabled() || l.NodeID == 0 {
+	l.RecordAccessDetail(user, source, network, target, accesslog.Details{})
+}
+
+func (l *Limiter) RecordAccessDetail(user, source, network, target string, d accesslog.Details) {
+	if !accesslog.Enabled() || l == nil || l.NodeID == 0 {
 		return
 	}
 	v, ok := l.UserLimitInfo.Load(user)
 	if !ok {
 		return
 	}
-	event, ok := accesslog.NewEvent(l.NodeID, v.(*UserLimitInfo).UID, source, network, target)
+	event, ok := accesslog.NewDetailedEvent(l.NodeID, v.(*UserLimitInfo).UID, source, network, target, d)
 	if ok {
 		accesslog.Record(event)
 	}

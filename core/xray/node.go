@@ -2,9 +2,13 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/InazumaV/V2bX/api/panel"
+	"github.com/InazumaV/V2bX/common/format"
 	"github.com/InazumaV/V2bX/conf"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/inbound"
@@ -71,6 +75,36 @@ func (c *Xray) addOutbound(config *core.OutboundHandlerConfig) error {
 		return err
 	}
 	return nil
+}
+
+func (c *Xray) DelNodeWithTraffic(tag string) ([]panel.UserTraffic, error) {
+	if err := c.removeInbound(tag); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	prefix := format.UserTag(tag, "")
+	var retireErr error
+	c.users.mapLock.RLock()
+	for email := range c.users.uidMap {
+		if strings.HasPrefix(email, prefix) {
+			retireErr = errors.Join(retireErr, c.dispatcher.RetireUser(ctx, email))
+		}
+	}
+	c.users.mapLock.RUnlock()
+	traffic, drainErr := c.DrainUserTraffic(tag, nil)
+	if retireErr == nil {
+		c.users.mapLock.Lock()
+		for email := range c.users.uidMap {
+			if strings.HasPrefix(email, prefix) {
+				delete(c.users.uidMap, email)
+			}
+		}
+		delete(c.nodeReportMinTrafficBytes, tag)
+		c.dispatcher.Counter.Delete(tag)
+		c.users.mapLock.Unlock()
+	}
+	return traffic, errors.Join(c.removeOutbound(tag), retireErr, drainErr)
 }
 
 func (c *Xray) DelNode(tag string) error {

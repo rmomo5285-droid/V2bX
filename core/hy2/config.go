@@ -203,13 +203,20 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	// Depending on the config, we build a chain like this:
 	// Resolver(ACL(Outbounds...))
 
+	resolve, err := outboundResolver(c)
+	if err != nil {
+		return nil, err
+	}
 	// Outbounds
 	var obs []outbounds.OutboundEntry
 	if len(c.Outbounds) == 0 {
 		// Guarantee we have at least one outbound
 		obs = []outbounds.OutboundEntry{{
-			Name:     "default",
-			Outbound: outbounds.NewDirectOutboundSimple(outbounds.DirectOutboundModeAuto),
+			Name: "default",
+			Outbound: &safeResolvedPluggableOutbound{
+				next:     outbounds.NewDirectOutboundSimple(outbounds.DirectOutboundModeAuto),
+				resolver: resolve,
+			},
 		}}
 	} else {
 		obs = make([]outbounds.OutboundEntry, len(c.Outbounds))
@@ -222,6 +229,9 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 			switch strings.ToLower(entry.Type) {
 			case "direct":
 				ob, err = serverConfigOutboundDirectToOutbound(entry.Direct)
+				if err == nil {
+					ob = &safeResolvedPluggableOutbound{next: ob, resolver: resolve}
+				}
 			case "socks5":
 				ob, err = serverConfigOutboundSOCKS5ToOutbound(entry.SOCKS5)
 			case "http":
@@ -238,7 +248,6 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	var uOb outbounds.PluggableOutbound // "unified" outbound
 
 	// ACL
-	hasACL := false
 	if c.ACL.File != "" && len(c.ACL.Inline) > 0 {
 		return nil, fmt.Errorf("cannot set both acl.file and acl.inline")
 	}
@@ -250,7 +259,6 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	}
 
 	if c.ACL.File != "" {
-		hasACL = true
 		acl, err := outbounds.NewACLEngineFromFile(c.ACL.File, obs, gLoader)
 		if err != nil {
 			return nil, err
@@ -258,7 +266,6 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 		uOb = acl
 	} else if len(c.ACL.Inline) > 0 {
 		n.Logger.Debug("found ACL Inline:", zap.Strings("Inline", c.ACL.Inline))
-		hasACL = true
 		acl, err := outbounds.NewACLEngineFromString(strings.Join(c.ACL.Inline, "\n"), obs, gLoader)
 		if err != nil {
 			return nil, err
@@ -269,40 +276,48 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 		uOb = obs[0].Outbound
 	}
 
+	return &outbounds.PluggableOutboundAdapter{
+		PluggableOutbound: resolve(&safeResolvedPluggableOutbound{next: uOb}),
+	}, nil
+}
+
+func outboundResolver(c *serverConfig) (func(outbounds.PluggableOutbound) outbounds.PluggableOutbound, error) {
 	switch strings.ToLower(c.Resolver.Type) {
 	case "", "system":
-		if hasACL {
-			// If the user uses ACL, we must put a resolver in front of it,
-			// for IP rules to work on domain requests.
-			uOb = outbounds.NewSystemResolver(uOb)
-		}
-		// Otherwise we can just rely on outbound handling on its own.
+		// Always resolve domains before safeResolvedPluggableOutbound (and ACL,
+		// if present) so DNS-rebinding to private/metadata IPs is caught pre-dial.
+		return outbounds.NewSystemResolver, nil
 	case "tcp":
 		if c.Resolver.TCP.Addr == "" {
 			return nil, fmt.Errorf("empty resolver address")
 		}
-		uOb = outbounds.NewStandardResolverTCP(c.Resolver.TCP.Addr, c.Resolver.TCP.Timeout, uOb)
+		return func(next outbounds.PluggableOutbound) outbounds.PluggableOutbound {
+			return outbounds.NewStandardResolverTCP(c.Resolver.TCP.Addr, c.Resolver.TCP.Timeout, next)
+		}, nil
 	case "udp":
 		if c.Resolver.UDP.Addr == "" {
 			return nil, fmt.Errorf("empty resolver address")
 		}
-		uOb = outbounds.NewStandardResolverUDP(c.Resolver.UDP.Addr, c.Resolver.UDP.Timeout, uOb)
+		return func(next outbounds.PluggableOutbound) outbounds.PluggableOutbound {
+			return outbounds.NewStandardResolverUDP(c.Resolver.UDP.Addr, c.Resolver.UDP.Timeout, next)
+		}, nil
 	case "tls", "tcp-tls":
 		if c.Resolver.TLS.Addr == "" {
 			return nil, fmt.Errorf("empty resolver address")
 		}
-		uOb = outbounds.NewStandardResolverTLS(c.Resolver.TLS.Addr, c.Resolver.TLS.Timeout, c.Resolver.TLS.SNI, c.Resolver.TLS.Insecure, uOb)
+		return func(next outbounds.PluggableOutbound) outbounds.PluggableOutbound {
+			return outbounds.NewStandardResolverTLS(c.Resolver.TLS.Addr, c.Resolver.TLS.Timeout, c.Resolver.TLS.SNI, c.Resolver.TLS.Insecure, next)
+		}, nil
 	case "https", "http":
 		if c.Resolver.HTTPS.Addr == "" {
 			return nil, fmt.Errorf("empty resolver address")
 		}
-		uOb = outbounds.NewDoHResolver(c.Resolver.HTTPS.Addr, c.Resolver.HTTPS.Timeout, c.Resolver.HTTPS.SNI, c.Resolver.HTTPS.Insecure, uOb)
+		return func(next outbounds.PluggableOutbound) outbounds.PluggableOutbound {
+			return outbounds.NewDoHResolver(c.Resolver.HTTPS.Addr, c.Resolver.HTTPS.Timeout, c.Resolver.HTTPS.SNI, c.Resolver.HTTPS.Insecure, next)
+		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported resolver type")
 	}
-	Outbound := &outbounds.PluggableOutboundAdapter{PluggableOutbound: uOb}
-
-	return Outbound, nil
 }
 
 func (n *Hysteria2node) getMasqHandler(tlsconfig *server.TLSConfig, conn net.PacketConn, c *serverConfig) (*masqHandlerLogWrapper, error) {
@@ -419,7 +434,14 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 	if err != nil {
 		return nil, err
 	}
-	streamUsers := n.TrafficLogger.(*HookServer).StreamUsers
+	traffic := n.TrafficLogger.(*HookServer)
+	if c.ACL.File == "" && len(c.ACL.Inline) == 0 {
+		traffic.OutboundTag = "default"
+		if len(c.Outbounds) > 0 {
+			traffic.OutboundTag = c.Outbounds[0].Name
+		}
+	}
+	streamUsers := traffic.StreamUsers
 	requestHook := newPolicyRequestHook(n.Tag, sniffHook, streamUsers, n.Logger)
 	Outbound, err := n.getOutboundConfig(c)
 	if err != nil {

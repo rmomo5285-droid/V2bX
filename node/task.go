@@ -149,10 +149,7 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, new
 	}
 
 	log.WithField("tag", c.tag).Info("Node changed, reload")
-	c.collectUserTraffic()
-	if err := safeCoreCall("delete current node", func() error {
-		return c.server.DelNode(c.tag)
-	}); err != nil {
+	if err := safeCoreCall("delete current node", c.retireNode); err != nil {
 		return c.rollbackNodeReload(
 			oldInfo,
 			oldUsers,
@@ -240,8 +237,15 @@ func (c *Controller) applyUserUpdate(newUsers []panel.UserInfo) (deleted, added 
 	}
 
 	if len(deleted) > 0 {
-		c.collectUserTraffic()
 		if err := safeCoreCall("delete users", func() error {
+			c.trafficReportMu.Lock()
+			defer c.trafficReportMu.Unlock()
+			if retirer, ok := c.server.(vCore.UserTrafficRetirer); ok {
+				traffic, err := retirer.DelUsersWithTraffic(deleted, c.tag, c.info)
+				c.mergePendingTraffic(traffic)
+				return err
+			}
+			c.drainUserTraffic(deleted)
 			return c.server.DelUsers(deleted, c.tag, c.info)
 		}); err != nil {
 			restoreErr := restoreCoreUsers(c.server, c.tag, c.info, deleted)

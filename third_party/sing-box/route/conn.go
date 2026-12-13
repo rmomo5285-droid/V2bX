@@ -55,7 +55,46 @@ func (m *ConnectionManager) Close() error {
 	return nil
 }
 
+type outboundResultReporter interface {
+	ReportOutboundResult(netip.Addr, error)
+}
+
+type forwardingTracker interface {
+	BeginForwarding(context.Context) (context.Context, func())
+}
+
+func beginForwarding(ctx context.Context, conn io.Closer, onClose N.CloseHandlerFunc) (context.Context, func()) {
+	tracker, ok := common.Cast[forwardingTracker](conn)
+	if !ok {
+		return ctx, func() {}
+	}
+	ctx, finish := tracker.BeginForwarding(ctx)
+	if finish == nil {
+		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
+	}
+	return ctx, finish
+}
+
+func reportOutboundResult(conn any, outbound N.Dialer, addr netip.Addr, err error) {
+	if tracker, ok := common.Cast[outboundResultReporter](conn); ok {
+		if ob, ok := outbound.(adapter.Outbound); !ok || ob.Type() != C.TypeDirect {
+			addr = netip.Addr{}
+		}
+		tracker.ReportOutboundResult(addr, err)
+	}
+}
+
 func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx, finish := beginForwarding(ctx, conn, onClose)
+	if finish == nil {
+		return
+	}
+	var copying bool
+	defer func() {
+		if !copying {
+			finish()
+		}
+	}()
 	ctx = adapter.WithContext(ctx, &metadata)
 	var (
 		remoteConn net.Conn
@@ -67,6 +106,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		remoteConn, err = this.DialContext(ctx, N.NetworkTCP, metadata.Destination)
 	}
 	if err != nil {
+		reportOutboundResult(conn, this, netip.Addr{}, err)
 		var remoteString string
 		if len(metadata.DestinationAddresses) > 0 {
 			remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -82,6 +122,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		m.logger.ErrorContext(ctx, err)
 		return
 	}
+	reportOutboundResult(conn, this, M.AddrFromNet(remoteConn.RemoteAddr()), nil)
 	err = N.ReportConnHandshakeSuccess(conn, remoteConn)
 	if err != nil {
 		err = E.Cause(err, "report handshake success")
@@ -93,6 +134,7 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	if metadata.TLSFragment || metadata.TLSRecordFragment {
 		remoteConn = tf.NewConn(remoteConn, ctx, metadata.TLSFragment, metadata.TLSRecordFragment, metadata.TLSFragmentFallbackDelay)
 	}
+	stopClose := context.AfterFunc(ctx, func() { _ = remoteConn.Close() })
 	m.access.Lock()
 	element := m.connections.PushBack(conn)
 	m.access.Unlock()
@@ -104,11 +146,31 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 	var done atomic.Bool
 	m.preConnectionCopy(ctx, conn, remoteConn, false, &done, onClose)
 	m.preConnectionCopy(ctx, remoteConn, conn, true, &done, onClose)
-	go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
-	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose)
+	copying = true
+	var remaining atomic.Int32
+	remaining.Store(2)
+	copyDirection := func(source, destination net.Conn, download bool) {
+		m.connectionCopy(ctx, source, destination, download, &done, onClose)
+		if remaining.Add(-1) == 0 {
+			stopClose()
+			finish()
+		}
+	}
+	go copyDirection(conn, remoteConn, false)
+	go copyDirection(remoteConn, conn, true)
 }
 
 func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+	ctx, finish := beginForwarding(ctx, conn, onClose)
+	if finish == nil {
+		return
+	}
+	var copying bool
+	defer func() {
+		if !copying {
+			finish()
+		}
+	}()
 	ctx = adapter.WithContext(ctx, &metadata)
 	var (
 		remotePacketConn   net.PacketConn
@@ -134,6 +196,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remoteConn, err = this.DialContext(ctx, N.NetworkUDP, metadata.Destination)
 		}
 		if err != nil {
+			reportOutboundResult(conn, this, netip.Addr{}, err)
 			var remoteString string
 			if len(metadata.DestinationAddresses) > 0 {
 				remoteString = "[" + strings.Join(common.Map(metadata.DestinationAddresses, netip.Addr.String), ",") + "]"
@@ -161,6 +224,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			remotePacketConn, err = this.ListenPacket(ctx, metadata.Destination)
 		}
 		if err != nil {
+			reportOutboundResult(conn, this, netip.Addr{}, err)
 			var dialerString string
 			if outbound, isOutbound := this.(adapter.Outbound); isOutbound {
 				dialerString = " using outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
@@ -170,6 +234,13 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			m.logger.ErrorContext(ctx, err)
 			return
 		}
+	}
+	if !destinationAddress.IsValid() {
+		destinationAddress = metadata.Destination.Addr
+		reportOutboundResult(conn, this, destinationAddress, nil)
+		destinationAddress = netip.Addr{}
+	} else {
+		reportOutboundResult(conn, this, destinationAddress, nil)
 	}
 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
 	if err != nil {
@@ -213,6 +284,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
 	}
 	destination := bufio.NewPacketConn(remotePacketConn)
+	stopClose := context.AfterFunc(ctx, func() { _ = destination.Close() })
 	m.access.Lock()
 	element := m.connections.PushBack(conn)
 	m.access.Unlock()
@@ -222,8 +294,18 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 		m.connections.Remove(element)
 	})
 	var done atomic.Bool
-	go m.packetConnectionCopy(ctx, conn, destination, false, &done, onClose)
-	go m.packetConnectionCopy(ctx, destination, conn, true, &done, onClose)
+	copying = true
+	var remaining atomic.Int32
+	remaining.Store(2)
+	copyDirection := func(source N.PacketReader, target N.PacketWriter, download bool) {
+		m.packetConnectionCopy(ctx, source, target, download, &done, onClose)
+		if remaining.Add(-1) == 0 {
+			stopClose()
+			finish()
+		}
+	}
+	go copyDirection(conn, destination, false)
+	go copyDirection(destination, conn, true)
 }
 
 func (m *ConnectionManager) preConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
@@ -267,9 +349,14 @@ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn,
 		if cachedSrc, isCached := sourceReader.(N.CachedReader); isCached {
 			cachedBuffer := cachedSrc.ReadCached()
 			if cachedBuffer != nil {
-				dataLen := cachedBuffer.Len()
-				_, err := destination.Write(cachedBuffer.Bytes())
+				dataLen, err := destinationWriter.Write(cachedBuffer.Bytes())
 				cachedBuffer.Release()
+				for _, counter := range readCounters {
+					counter(int64(dataLen))
+				}
+				for _, counter := range writeCounters {
+					counter(int64(dataLen))
+				}
 				if err != nil {
 					if done.Swap(true) {
 						onClose(err)
@@ -281,12 +368,6 @@ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn,
 						m.logger.ErrorContext(ctx, "connection download payload: ", err)
 					}
 					return
-				}
-				for _, counter := range readCounters {
-					counter(int64(dataLen))
-				}
-				for _, counter := range writeCounters {
-					counter(int64(dataLen))
 				}
 			}
 			continue

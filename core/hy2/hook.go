@@ -1,8 +1,11 @@
 package hy2
 
 import (
+	"net"
+	"strings"
 	"sync"
 
+	"github.com/InazumaV/V2bX/common/accesslog"
 	"github.com/InazumaV/V2bX/common/counter"
 	"github.com/InazumaV/V2bX/common/format"
 	"github.com/InazumaV/V2bX/limiter"
@@ -13,27 +16,110 @@ import (
 var _ server.TrafficLogger = (*HookServer)(nil)
 
 type HookServer struct {
+	auth                  *V2bX
 	Tag                   string
 	logger                *zap.Logger
 	Counter               sync.Map
 	ReportMinTrafficBytes int64
 	StreamUsers           *hy2StreamUsers
+	EventLogger           *serverLogger
+	OutboundTag           string
 }
 
 func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamStats) {
-	if h.StreamUsers != nil {
-		h.StreamUsers.Store(stream, authUser(stats.AuthID))
+	if h.StreamUsers != nil && stats != nil {
+		sourceIP := ""
+		if h.EventLogger != nil {
+			sourceIP = h.EventLogger.deviceIP(stats.AuthID)
+		}
+		uid := 0
+		if l, err := limiter.GetLimiter(h.Tag); err == nil {
+			if v, ok := l.UserLimitInfo.Load(format.UserTag(h.Tag, authUser(stats.AuthID))); ok {
+				uid = v.(*limiter.UserLimitInfo).UID
+			}
+		}
+		h.StreamUsers.Store(stream, stats, sourceIP, uid)
 	}
 }
 
 func (h *HookServer) UntraceStream(stream server.HyStream) {
-	if h.StreamUsers != nil {
-		h.StreamUsers.Delete(stream)
+	if h.StreamUsers == nil {
+		return
+	}
+	entry, ok := h.StreamUsers.Take(stream)
+	if !ok || entry == nil || entry.stats == nil {
+		return
+	}
+	stats := entry.stats
+	rawTarget := stats.ReqAddr.Load()
+	hookedTarget := stats.HookedReqAddr.Load()
+	target := rawTarget
+	var origIP string
+	if hookedTarget != "" && hookedTarget != rawTarget {
+		target = hookedTarget
+		if rawHost, _, err := net.SplitHostPort(rawTarget); err == nil && net.ParseIP(strings.Trim(rawHost, "[]")) != nil {
+			origIP = strings.Trim(rawHost, "[]")
+		}
+	}
+	if target == "" {
+		return
+	}
+	if !accesslog.Enabled() {
+		return
+	}
+	sourceIP := entry.sourceIP
+	if sourceIP == "" && h.EventLogger != nil {
+		sourceIP = h.EventLogger.deviceIP(stats.AuthID)
+	}
+	if sourceIP == "" {
+		return
+	}
+
+	entry.mu.Lock()
+	sniffProto := entry.sniffProto
+	rejectReason := entry.rejectReason
+	entry.mu.Unlock()
+
+	action := "allow"
+	if rejectReason != "" {
+		action = "reject"
+	} else if stats.State.Load() != server.StreamStateEstablished {
+		// The upstream logger reports outbound policy failures without a stream ID.
+		return
+	}
+
+	// Tx is client upload in the upstream copy loop and includes the bytes
+	// successfully replayed by the request hook's fast-open path.
+	limit, err := limiter.GetLimiter(h.Tag)
+	if err != nil {
+		return
+	}
+	event, ok := accesslog.NewDetailedEvent(limit.NodeID, entry.uid, sourceIP, "tcp", target, accesslog.Details{
+		StartTime:      stats.InitialTime,
+		OrigDestIP:     origIP,
+		Action:         action,
+		RejectReason:   rejectReason,
+		SniffProtocol:  sniffProto,
+		OutboundTag:    h.OutboundTag,
+		CoreType:       "hy2",
+		UploadBytes:    stats.Tx.Load(),
+		DownloadBytes:  stats.Rx.Load(),
+		TrafficTracked: action == "allow",
+	})
+	if ok {
+		accesslog.Record(event)
 	}
 }
 
 func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 	id = authUser(id)
+	if h.auth != nil {
+		h.auth.mutex.RLock()
+		defer h.auth.mutex.RUnlock()
+		if _, active := h.auth.usersMap[h.Tag][id]; !active {
+			return false
+		}
+	}
 
 	limiterinfo, err := limiter.GetLimiter(h.Tag)
 	if err != nil {
@@ -45,25 +131,17 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 	if !ok {
 		return false
 	}
-	{
-		userlimitInfo := userLimit.(*limiter.UserLimitInfo)
-		if userlimitInfo.OverLimit.Swap(false) {
-			return false
-		}
+	if userLimit.(*limiter.UserLimitInfo).OverLimit.Swap(false) {
+		return false
 	}
 	if decision := limiterinfo.CheckAbuseBlocked(format.UserTag(h.Tag, id)); decision.Reject {
 		return false
 	}
 
-	c := counter.LoadOrCreate(&h.Counter, h.Tag)
-
-	{
-		tc := c
-		tc.Rx(id, int(rx))
-		tc.Tx(id, int(tx))
-		return true
-	}
-
+	storage := counter.LoadOrCreate(&h.Counter, h.Tag).GetCounter(id)
+	storage.UpCounter.Add(int64(tx))
+	storage.DownCounter.Add(int64(rx))
+	return true
 }
 
 func (s *HookServer) LogOnlineState(id string, online bool) {

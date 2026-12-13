@@ -53,7 +53,7 @@ func TestBatchWireFormatAndConfiguredDestination(t *testing.T) {
 			if err := json.Unmarshal([]byte(line), &got); err != nil {
 				t.Error(err)
 			}
-			if len(got) != 8 || got["host"] != "example.com" || got["user_id"] != float64(42) || got["user_ip"] != "198.51.100.1" {
+			if len(got) != 18 || got["host"] != "example.com" || got["action"] != "unknown" || got["user_id"] != float64(42) || got["user_ip"] != "198.51.100.1" {
 				t.Errorf("wrong event: %v", got)
 			}
 		}
@@ -174,7 +174,7 @@ func TestConfigAndEventValidation(t *testing.T) {
 	c.Database = "custom_db"
 	c.Table = "events"
 	p, err := c.Prepare()
-	if err != nil || !strings.Contains(p.Endpoint, "custom_db.events") {
+	if err != nil || !strings.Contains(p.Endpoint, "custom_db.events") || !strings.Contains(p.Endpoint, "input_format_skip_unknown_fields=1") {
 		t.Fatalf("database/table not configurable: %v", err)
 	}
 	c.Table = "events; DROP TABLE x"
@@ -184,6 +184,23 @@ func TestConfigAndEventValidation(t *testing.T) {
 	e, ok := NewEvent(1, 2, "2001:db8::1", "udp", "[2001:db8::2]:443")
 	if !ok || e.DestIP != "2001:db8::2" || e.Network != "udp" {
 		t.Fatalf("IPv6: %+v", e)
+	}
+	detailed, ok := NewDetailedEvent(1, 2, "198.51.100.1", "tcp", "video.example.com:443", Details{
+		StartTime:      time.Now().Add(-250 * time.Millisecond),
+		OrigDestIP:     "93.184.216.34",
+		Action:         "allow",
+		SniffProtocol:  "tls",
+		OutboundTag:    "direct",
+		CoreType:       "xray",
+		UploadBytes:    1024,
+		DownloadBytes:  65536,
+		TrafficTracked: true,
+	})
+	if !ok || detailed.Host != "video.example.com" || detailed.DestIP != "93.184.216.34" ||
+		detailed.SniffProtocol != "tls" || detailed.OutboundTag != "direct" ||
+		detailed.UploadBytes != 1024 || detailed.DownloadBytes != 65536 ||
+		detailed.TrafficTracked != 1 || detailed.DurationMs == 0 {
+		t.Fatalf("detailed event mismatch: %+v", detailed)
 	}
 	if _, ok := NewEvent(1, 2, "198.51.100.1", "tcp", strings.Repeat("a", 300)+":443"); ok {
 		t.Fatal("oversize host accepted")

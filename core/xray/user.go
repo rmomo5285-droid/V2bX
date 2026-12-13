@@ -2,13 +2,14 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/counter"
 	"github.com/InazumaV/V2bX/common/format"
 	vCore "github.com/InazumaV/V2bX/core"
-	"github.com/InazumaV/V2bX/core/xray/app/dispatcher"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/proxy"
 )
@@ -29,32 +30,40 @@ func (c *Xray) GetUserManager(tag string) (proxy.UserManager, error) {
 	return userManager, nil
 }
 
-func (c *Xray) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
+func (c *Xray) DelUsers(users []panel.UserInfo, tag string, info *panel.NodeInfo) error {
+	_, err := c.DelUsersWithTraffic(users, tag, info)
+	return err
+}
+
+func (c *Xray) DelUsersWithTraffic(users []panel.UserInfo, tag string, _ *panel.NodeInfo) ([]panel.UserTraffic, error) {
 	userManager, err := c.GetUserManager(tag)
 	if err != nil {
-		return fmt.Errorf("get user manager error: %s", err)
+		return nil, fmt.Errorf("get user manager error: %s", err)
 	}
-	var user string
 	c.users.mapLock.Lock()
 	defer c.users.mapLock.Unlock()
-	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
-		err = userManager.RemoveUser(context.Background(), user)
-		if err != nil {
-			return err
+	var traffic []panel.UserTraffic
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var retireErr error
+	for _, user := range users {
+		key := format.UserTag(tag, user.Uuid)
+		if err := userManager.RemoveUser(context.Background(), key); err != nil {
+			return traffic, errors.Join(retireErr, err)
 		}
-		delete(c.users.uidMap, user)
+		if err := c.dispatcher.RetireUser(ctx, key); err != nil {
+			retireErr = errors.Join(retireErr, fmt.Errorf("wait for Xray user traffic: %w", err))
+			continue
+		}
 		if v, ok := c.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
+			up, down := v.(*counter.TrafficCounter).Take(key)
+			if uid := c.users.uidMap[key]; uid > 0 && up+down > 0 {
+				traffic = append(traffic, panel.UserTraffic{UID: uid, Upload: up, Download: down})
+			}
 		}
-		if v, ok := c.dispatcher.LinkManagers.Load(user); ok {
-			lm := v.(*dispatcher.LinkManager)
-			lm.CloseAll()
-			c.dispatcher.LinkManagers.Delete(user)
-		}
+		delete(c.users.uidMap, key)
 	}
-	return nil
+	return traffic, retireErr
 }
 
 func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic, error) {
@@ -90,6 +99,49 @@ func (x *Xray) GetUserTrafficSlice(tag string, reset bool) ([]panel.UserTraffic,
 		return trafficSlice, nil
 	}
 	return nil, nil
+}
+
+func (x *Xray) DrainUserTraffic(tag string, users []panel.UserInfo) ([]panel.UserTraffic, error) {
+	x.users.mapLock.RLock()
+	defer x.users.mapLock.RUnlock()
+	v, ok := x.dispatcher.Counter.Load(tag)
+	if !ok {
+		return nil, nil
+	}
+	c := v.(*counter.TrafficCounter)
+	var filter map[string]struct{}
+	if len(users) > 0 {
+		filter = make(map[string]struct{}, len(users))
+		for i := range users {
+			filter[format.UserTag(tag, users[i].Uuid)] = struct{}{}
+		}
+	}
+	trafficSlice := make([]panel.UserTraffic, 0)
+	c.Counters.Range(func(key, value interface{}) bool {
+		email := key.(string)
+		if filter != nil {
+			if _, match := filter[email]; !match {
+				return true
+			}
+		}
+		uid := x.users.uidMap[email]
+		if uid == 0 {
+			return true
+		}
+		up, down := value.(*counter.TrafficStorage).Read(true)
+		if up+down > 0 {
+			trafficSlice = append(trafficSlice, panel.UserTraffic{
+				UID:      uid,
+				Upload:   up,
+				Download: down,
+			})
+		}
+		return true
+	})
+	if len(trafficSlice) == 0 {
+		return nil, nil
+	}
+	return trafficSlice, nil
 }
 
 func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
@@ -134,6 +186,7 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 		if err != nil {
 			return 0, err
 		}
+		c.dispatcher.ActivateUser(mUser.Email)
 		err = man.AddUser(context.Background(), mUser)
 		if err != nil {
 			return 0, err

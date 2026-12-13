@@ -170,6 +170,19 @@ func (g *UDPFlowGuard) Check(destination string) AbuseDecision {
 	return AbuseDecision{}
 }
 
+func (g *UDPFlowGuard) DistinctTargets() uint16 {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := len(g.destinations)
+	if n > 65535 {
+		return 65535
+	}
+	return uint16(n)
+}
+
 func (g *abuseGuard) checkOutbound(user, destination string, now time.Time) AbuseDecision {
 	state, ok := g.stateFor(user, now)
 	if !ok {

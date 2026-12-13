@@ -65,7 +65,7 @@ bash upgrade-accesslog.sh --archive /root/V2bX-linux-64.zip --sha256 ACTUAL_SHA2
 认证通过 `X-ClickHouse-User`、`X-ClickHouse-Key` 请求头传递；面板用独立 reader。
 不要将 ClickHouse 原生端口暴露给公网。成功应返回空响应体 2xx；错误应返回非 2xx。
 代理需等待 INSERT 执行结果，例如设置 `async_insert=1`、`wait_for_async_insert=1`、
-`wait_end_of_query=1`。返回 200 但有异常码/非空正文视为结果不确定。
+`wait_end_of_query=1`、`input_format_skip_unknown_fields=1`（确保节点与 ClickHouse 表结构滚动升级期间不会因扩展字段报错丢包）。返回 200 但有异常码/非空正文视为结果不确定。
 
 兼容已部署 across_log-panel 的建表示例：
 
@@ -108,7 +108,7 @@ TTL time + INTERVAL 7 DAY DELETE;
 
 ## 内存、失败与保留
 
-默认队列 256 条、估算负载上限 256 KiB，批次最多 64 条/64 KiB，5 秒刷一次，
+默认队列 1024 条、估算负载上限 1 MiB，批次最多 128 条/64 KiB，5 秒刷一次，
 单请求超时 10 秒，只有一个发送 worker 和一个在途请求。队列满直接丢弃并计数，
 不上报路径中等待网络，不写本地访问文件。队列加批次只是数据缓冲预算，
 不等于 Go 进程总 RSS，TLS、运行时和核心本身另占内存。

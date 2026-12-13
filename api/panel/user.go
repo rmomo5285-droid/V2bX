@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -111,12 +112,26 @@ type UserTraffic struct {
 
 // ReportUserTraffic reports the user traffic
 func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
+	return c.reportUserTraffic(nil, userTraffic)
+}
+
+// ReportUserTrafficWithContext reports user traffic using an explicit context
+// (for example, a bounded shutdown flush after background polling was cancelled).
+func (c *Client) ReportUserTrafficWithContext(ctx context.Context, userTraffic []UserTraffic) error {
+	return c.reportUserTraffic(ctx, userTraffic)
+}
+
+func (c *Client) reportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	path := c.apiPath("push")
-	r, err := c.request().
+	req := c.request()
+	if ctx != nil {
+		req.SetContext(ctx)
+	}
+	r, err := req.
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)

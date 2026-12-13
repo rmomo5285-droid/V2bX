@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/InazumaV/V2bX/limiter"
+	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/transport"
@@ -14,21 +15,42 @@ import (
 
 // Track both halves: a client can finish uploading while a long download is
 // still active. Mux may return from Dispatch before its asynchronous flow ends.
-func trackLink(ctx context.Context, link *transport.Link, device *limiter.DeviceLease) {
-	if device == nil {
+//
+// CRITICAL: xray-core's CopyRawConnIfExist (Linux splice / XTLS Vision zero-copy)
+// performs a direct type assertion `writer.(*dispatcher.SizeStatWriter)` on
+// link.Writer. When link.Writer is a *dispatcher.SizeStatWriter, we MUST wrap
+// its inner Writer rather than replacing the outer *dispatcher.SizeStatWriter,
+// otherwise all spliced downlink bytes bypass user traffic accounting!
+func trackLink(ctx context.Context, link *transport.Link, device *limiter.DeviceLease, onFinish func()) {
+	if device == nil && onFinish == nil {
 		return
 	}
-	stop := context.AfterFunc(ctx, device.Close)
+	var doneOnce sync.Once
+	complete := func() {
+		doneOnce.Do(func() {
+			if device != nil {
+				device.Close()
+			}
+			if onFinish != nil {
+				onFinish()
+			}
+		})
+	}
+	stop := context.AfterFunc(ctx, complete)
 	var remaining atomic.Int32
 	remaining.Store(2)
 	finish := func() {
 		if remaining.Add(-1) == 0 {
 			stop()
-			device.Close()
+			complete()
 		}
 	}
 	link.Reader = &onlineReader{Reader: link.Reader, finish: finish}
-	link.Writer = &onlineWriter{Writer: link.Writer, finish: finish}
+	if statWriter, ok := link.Writer.(*dispatcher.SizeStatWriter); ok {
+		statWriter.Writer = &onlineWriter{Writer: statWriter.Writer, finish: finish}
+	} else {
+		link.Writer = &onlineWriter{Writer: link.Writer, finish: finish}
+	}
 }
 
 type onlineReader struct {
@@ -67,5 +89,13 @@ type onlineWriter struct {
 	finish func()
 }
 
-func (w *onlineWriter) Close() error { w.once.Do(w.finish); return common.Close(w.Writer) }
-func (w *onlineWriter) Interrupt()   { w.once.Do(w.finish); common.Interrupt(w.Writer) }
+func (w *onlineWriter) Close() error {
+	err := common.Close(w.Writer)
+	w.once.Do(w.finish)
+	return err
+}
+
+func (w *onlineWriter) Interrupt() {
+	common.Interrupt(w.Writer)
+	w.once.Do(w.finish)
+}

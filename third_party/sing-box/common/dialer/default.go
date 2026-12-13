@@ -45,9 +45,19 @@ type DefaultDialer struct {
 	fallbackNetworkType    []C.InterfaceType
 	networkFallbackDelay   time.Duration
 	networkLastFallback    common.TypedValue[time.Time]
+	packetControl          control.Func
 }
 
+// DirectOutboundControl is an optional pre-connect socket guard registered by
+// V2bX to block domains resolving to private/cloud-metadata IPs on direct
+// user outbounds without affecting internal DNS or NTP transports.
+var DirectOutboundControl control.Func
+
 func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDialer, error) {
+	return newDefaultWithSafety(ctx, options, false)
+}
+
+func newDefaultWithSafety(ctx context.Context, options option.DialerOptions, directOutbound bool) (*DefaultDialer, error) {
 	networkManager := service.FromContext[adapter.NetworkManager](ctx)
 	platformInterface := service.FromContext[platform.Interface](ctx)
 
@@ -138,6 +148,11 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 		dialer.Control = control.Append(dialer.Control, control.ProtectPath(options.ProtectPath))
 		listener.Control = control.Append(listener.Control, control.ProtectPath(options.ProtectPath))
 	}
+	var packetControl control.Func
+	if directOutbound && DirectOutboundControl != nil {
+		packetControl = DirectOutboundControl
+		dialer.Control = control.Append(dialer.Control, DirectOutboundControl)
+	}
 	if options.ConnectTimeout != 0 {
 		dialer.Timeout = time.Duration(options.ConnectTimeout)
 	} else {
@@ -189,6 +204,7 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 		udpDialer4:             udpDialer4,
 		udpDialer6:             udpDialer6,
 		udpListener:            listener,
+		packetControl:          packetControl,
 		udpAddr4:               udpAddr4,
 		udpAddr6:               udpAddr6,
 		netns:                  options.NetNs,
@@ -294,7 +310,7 @@ func (d *DefaultDialer) DialParallelInterface(ctx context.Context, network strin
 
 func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	if d.networkStrategy == nil {
-		return trackPacketConn(listener.ListenNetworkNamespace[net.PacketConn](d.netns, func() (net.PacketConn, error) {
+		conn, err := listener.ListenNetworkNamespace[net.PacketConn](d.netns, func() (net.PacketConn, error) {
 			if destination.IsIPv6() {
 				return d.udpListener.ListenPacket(ctx, N.NetworkUDP, d.udpAddr6)
 			} else if destination.IsIPv4() && !destination.Addr.IsUnspecified() {
@@ -302,7 +318,8 @@ func (d *DefaultDialer) ListenPacket(ctx context.Context, destination M.Socksadd
 			} else {
 				return d.udpListener.ListenPacket(ctx, N.NetworkUDP, d.udpAddr4)
 			}
-		}))
+		})
+		return d.trackPacketConn(ctx, conn, err)
 	} else {
 		return d.ListenSerialInterfacePacket(ctx, destination, d.networkStrategy, d.networkType, d.fallbackNetworkType, d.networkFallbackDelay)
 	}
@@ -346,7 +363,37 @@ func (d *DefaultDialer) ListenSerialInterfacePacket(ctx context.Context, destina
 			return nil, err
 		}
 	}
-	return trackPacketConn(packetConn, nil)
+	return d.trackPacketConn(ctx, packetConn, nil)
+}
+
+// Guard the address handed to the socket after DNS and NAT rewriting.
+func (d *DefaultDialer) trackPacketConn(ctx context.Context, conn net.PacketConn, err error) (net.PacketConn, error) {
+	conn, err = trackPacketConn(conn, err)
+	if err == nil && d.packetControl != nil {
+		if metadata := adapter.ContextFrom(ctx); metadata != nil && metadata.Inbound != "" {
+			conn = &guardedPacketConn{PacketConn: conn, control: d.packetControl}
+		}
+	}
+	return conn, err
+}
+
+type guardedPacketConn struct {
+	net.PacketConn
+	control control.Func
+}
+
+func (c *guardedPacketConn) WriteTo(payload []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		return 0, errors.New("missing UDP destination")
+	}
+	target := M.SocksaddrFromNet(addr)
+	if !target.Addr.IsValid() {
+		return 0, errors.New("UDP destination must resolve before sending")
+	}
+	if err := c.control(N.NetworkUDP, target.String(), nil); err != nil {
+		return 0, err
+	}
+	return c.PacketConn.WriteTo(payload, addr)
 }
 
 func (d *DefaultDialer) WireGuardControl() control.Func {

@@ -6,18 +6,38 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/InazumaV/V2bX/common/accesslog"
 	"github.com/InazumaV/V2bX/common/format"
 	"github.com/InazumaV/V2bX/limiter"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
+const maxTrackedHy2UDPSessions = 32768
+
+type hyUDPSessionKey struct {
+	authID    string
+	sessionID uint32
+}
+
+type hyUDPSession struct {
+	user         string
+	sourceIP     string
+	target       string
+	start        time.Time
+	rejectReason string
+}
+
 type serverLogger struct {
-	devicesMu sync.Mutex
-	devices   map[string]hyDevice
-	Tag       string
-	logger    *zap.Logger
+	devicesMu   sync.Mutex
+	devices     map[string]hyDevice
+	sessionsMu  sync.Mutex
+	udpSessions map[hyUDPSessionKey]hyUDPSession
+	streamUsers *hy2StreamUsers
+	Tag         string
+	logger      *zap.Logger
 }
 
 var logLevelMap = map[string]zapcore.Level{
@@ -50,6 +70,15 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 	},
 }
 
+func (l *serverLogger) deviceIP(authID string) string {
+	l.devicesMu.Lock()
+	defer l.devicesMu.Unlock()
+	if dev, ok := l.devices[authID]; ok {
+		return dev.ip
+	}
+	return ""
+}
+
 func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
 	authID := uuid
 	uuid = authUser(uuid)
@@ -79,6 +108,7 @@ func (l *serverLogger) Disconnect(addr net.Addr, uuid string, err error) {
 		delete(l.devices, authID)
 	}
 	l.devicesMu.Unlock()
+	l.flushAuthUDPSessions(authID)
 	l.logger.Info("client disconnected", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Error(err))
 }
 
@@ -91,7 +121,9 @@ func (l *serverLogger) TCPRequest(addr net.Addr, uuid, reqAddr string) {
 		return
 	}
 	l.trackDevice(authID, uuid, addr, limiterinfo, false)
+	rejectedByLimit := false
 	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
+		rejectedByLimit = true
 		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
 			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(true)
 		}
@@ -99,16 +131,44 @@ func (l *serverLogger) TCPRequest(addr net.Addr, uuid, reqAddr string) {
 			zap.String("addr", addr.String()), zap.String("target", reqAddr))
 	}
 	l.logger.Debug("TCP request", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr))
-	limiterinfo.RecordAccess(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), "tcp", reqAddr)
+	// When TraceStream is active on a live Hysteria2 server, UntraceStream emits
+	// the complete TCP event with Tx/Rx bytes and duration on stream close.
+	// Direct EventLogger unit tests without TraceStream fall back to immediate emit.
+	if l.streamUsers == nil {
+		action := "allow"
+		reason := ""
+		if rejectedByLimit {
+			action = "reject"
+			reason = "device_limit"
+		}
+		limiterinfo.RecordAccessDetail(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), "tcp", reqAddr, accesslog.Details{
+			Action:         action,
+			RejectReason:   reason,
+			CoreType:       "hy2",
+			TrafficTracked: false,
+		})
+	}
 }
 
 func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) {
 	uuid = authUser(uuid)
-	if reason := policyRejectionReason(err); reason != "" {
+	if reason := detailedPolicyRejectionReason("tcp", reqAddr, err); reason != "" {
 		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
+			limiterinfo.RecordAccessDetail(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), "tcp", reqAddr, accesslog.Details{
+				Action: "reject", RejectReason: reason, CoreType: "hy2", TrafficTracked: true,
+			})
 			l.logRejection(limiterinfo, uuid, reason, "policy rejected TCP request",
 				zap.String("target", reqAddr), zap.String("reason", err.Error()))
 		}
+		return
+	}
+	if errors.Is(err, errOutboundDialFailed) {
+		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
+			limiterinfo.RecordAccessDetail(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), "tcp", reqAddr, accesslog.Details{
+				Action: "error", RejectReason: "dial_error", CoreType: "hy2", TrafficTracked: true,
+			})
+		}
+		l.logger.Debug("TCP dial error", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.String("reqAddr", reqAddr), zap.Error(err))
 		return
 	}
 	if err == nil {
@@ -128,14 +188,18 @@ func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, 
 	}
 	l.trackDevice(authID, uuid, addr, limiterinfo, false)
 	taguuid := format.UserTag(l.Tag, uuid)
-	if _, r := limiterinfo.CheckLimit(taguuid, extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
+	sourceIP := extractIPFromAddr(addr)
+	var rejectReason string
+	if _, r := limiterinfo.CheckLimit(taguuid, sourceIP, addr.Network() == "tcp", true); r {
+		rejectReason = "device_limit"
+		if userLimit, ok := limiterinfo.UserLimitInfo.Load(taguuid); ok {
 			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(true)
 		}
 		l.logRejection(limiterinfo, uuid, "connection_or_device_limit", "connection or device limit rejected UDP request",
 			zap.String("addr", addr.String()), zap.String("target", reqAddr))
 	}
 	if decision := limiterinfo.CheckOutbound(taguuid, reqAddr); decision.Reject {
+		rejectReason = "abuse:" + decision.Reason
 		if userLimit, ok := limiterinfo.UserLimitInfo.Load(taguuid); ok {
 			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(true)
 		}
@@ -146,14 +210,53 @@ func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, 
 			zap.Time("blocked_until", decision.BlockedUntil))
 	}
 	l.logger.Debug("UDP request", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId), zap.String("reqAddr", reqAddr))
-	limiterinfo.RecordAccess(taguuid, extractIPFromAddr(addr), "udp", reqAddr)
+
+	sess := hyUDPSession{
+		user:         uuid,
+		sourceIP:     sourceIP,
+		target:       reqAddr,
+		start:        time.Now(),
+		rejectReason: rejectReason,
+	}
+	stored := false
+	l.sessionsMu.Lock()
+	if l.udpSessions == nil {
+		l.udpSessions = make(map[hyUDPSessionKey]hyUDPSession)
+	}
+	if len(l.udpSessions) < maxTrackedHy2UDPSessions {
+		l.udpSessions[hyUDPSessionKey{authID: authID, sessionID: sessionId}] = sess
+		stored = true
+	}
+	l.sessionsMu.Unlock()
+	if !stored {
+		l.emitUDPSession(limiterinfo, sess, "")
+	}
 }
 
 func (l *serverLogger) UDPError(addr net.Addr, uuid string, sessionId uint32, err error) {
+	authID := uuid
 	uuid = authUser(uuid)
-	if reason := policyRejectionReason(err); reason != "" {
+	var sess hyUDPSession
+	var hasSess bool
+	l.sessionsMu.Lock()
+	if l.udpSessions != nil {
+		key := hyUDPSessionKey{authID: authID, sessionID: sessionId}
+		sess, hasSess = l.udpSessions[key]
+		if hasSess {
+			delete(l.udpSessions, key)
+		}
+	}
+	l.sessionsMu.Unlock()
+
+	reason := detailedPolicyRejectionReason("udp", sess.target, err)
+	if hasSess {
 		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
-			l.logRejection(limiterinfo, uuid, reason, "policy rejected UDP request",
+			l.emitUDPSession(limiterinfo, sess, reason)
+		}
+	}
+	if reason != "" {
+		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
+			l.logRejection(limiterinfo, uuid, policyRejectionReason(err), "policy rejected UDP request",
 				zap.Uint32("sessionId", sessionId), zap.String("reason", err.Error()))
 		}
 		return
@@ -163,6 +266,49 @@ func (l *serverLogger) UDPError(addr net.Addr, uuid string, sessionId uint32, er
 	} else {
 		l.logger.Debug("UDP error", zap.String("addr", addr.String()), zap.String("uuid", uuid), zap.Uint32("sessionId", sessionId), zap.Error(err))
 	}
+}
+
+func (l *serverLogger) flushAuthUDPSessions(authID string) {
+	if authID == "" {
+		return
+	}
+	var pending []hyUDPSession
+	l.sessionsMu.Lock()
+	for key, sess := range l.udpSessions {
+		if key.authID == authID {
+			pending = append(pending, sess)
+			delete(l.udpSessions, key)
+		}
+	}
+	l.sessionsMu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	limiterinfo, err := limiter.GetLimiter(l.Tag)
+	if err != nil {
+		return
+	}
+	for _, sess := range pending {
+		l.emitUDPSession(limiterinfo, sess, "")
+	}
+}
+
+func (l *serverLogger) emitUDPSession(limiterinfo *limiter.Limiter, sess hyUDPSession, errReason string) {
+	reason := sess.rejectReason
+	if reason == "" {
+		reason = errReason
+	}
+	action := "allow"
+	if reason != "" {
+		action = "reject"
+	}
+	limiterinfo.RecordAccessDetail(format.UserTag(l.Tag, sess.user), sess.sourceIP, "udp", sess.target, accesslog.Details{
+		StartTime:      sess.start,
+		Action:         action,
+		RejectReason:   reason,
+		CoreType:       "hy2",
+		TrafficTracked: false,
+	})
 }
 
 func (l *serverLogger) logRejection(limiterinfo *limiter.Limiter, uuid, reason, message string, fields ...zap.Field) {
@@ -185,6 +331,27 @@ func policyRejectionReason(err error) string {
 		return "safety"
 	case errors.Is(err, errPanelRuleRejected):
 		return "panel_rule"
+	case errors.Is(err, errAbuseGuardRejected):
+		return "abuse"
+	default:
+		return ""
+	}
+}
+
+func detailedPolicyRejectionReason(network, target string, err error) string {
+	switch {
+	case errors.Is(err, errSafetyRuleRejected):
+		if target != "" {
+			if sub, reject := limiter.CheckSafetyDestination(network, target); reject {
+				return "safety:" + sub
+			}
+		}
+		return "safety:private_or_special_ip"
+	case errors.Is(err, errPanelRuleRejected):
+		if err != nil && strings.Contains(err.Error(), "protocol bittorrent") {
+			return "panel_protocol:bittorrent"
+		}
+		return "panel_domain"
 	case errors.Is(err, errAbuseGuardRejected):
 		return "abuse"
 	default:

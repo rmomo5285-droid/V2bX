@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 
@@ -20,6 +21,9 @@ type Controller struct {
 	onlineReportMu            sync.Mutex
 	trafficReportMu           sync.Mutex
 	pendingTraffic            map[int]panel.UserTraffic
+	trafficStateDir           string
+	savedTrafficChecked       bool
+	hasSavedTraffic           bool
 	server                    vCore.Core
 	apiClient                 *panel.Client
 	tag                       string
@@ -127,6 +131,9 @@ func (c *Controller) Start() (startErr error) {
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
 	c.startTasks(node)
+	if c.trafficStateDir != "" {
+		go c.replaySavedTrafficOnStart()
+	}
 	return nil
 }
 
@@ -158,12 +165,13 @@ func (c *Controller) Close() error {
 	}
 	var err error
 	if c.nodeAdded || c.info != nil {
-		err = safeCoreCall("delete closing node", func() error { return c.server.DelNode(c.tag) })
+		err = safeCoreCall("delete closing node", c.retireNode)
+		err = errors.Join(err, c.flushTrafficBeforeShutdown())
 	}
 	limiter.DeleteLimiter(c.tag)
 	c.nodeAdded = false
 	if err != nil {
-		return fmt.Errorf("del node error: %s", err)
+		return err
 	}
 	return nil
 }

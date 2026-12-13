@@ -3,14 +3,18 @@ package sing
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"sync"
 
+	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/protocol/direct"
 
 	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
+	"github.com/InazumaV/V2bX/limiter"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
@@ -40,6 +44,13 @@ type UserMap struct {
 }
 
 func init() {
+	dialer.DirectOutboundControl = limiter.SafeDialControl
+	direct.CheckUserResolvedAddr = func(addr netip.Addr) error {
+		if limiter.IsUnsafeAddr(addr) {
+			return &limiter.DestinationSafetyError{Reason: "private_or_special_ip", Target: addr.String()}
+		}
+		return nil
+	}
 	vCore.RegisterCore("sing", New)
 }
 
@@ -79,19 +90,16 @@ func New(c *conf.CoreConfig) (vCore.Core, error) {
 	if err != nil {
 		return nil, err
 	}
-	hs := &HookServer{
-		counter: sync.Map{},
-	}
+	users := &UserMap{uidMap: make(map[string]int)}
+	hs := &HookServer{users: users}
 	b.Router().AppendTracker(hs)
 	return &Sing{
-		ctx:        b.Router().GetCtx(),
-		box:        b,
-		hookServer: hs,
-		router:     b.Router(),
-		logFactory: b.LogFactory(),
-		users: &UserMap{
-			uidMap: make(map[string]int),
-		},
+		ctx:                       b.Router().GetCtx(),
+		box:                       b,
+		hookServer:                hs,
+		router:                    b.Router(),
+		logFactory:                b.LogFactory(),
+		users:                     users,
 		nodeReportMinTrafficBytes: make(map[string]int64),
 	}, nil
 }

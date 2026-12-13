@@ -22,12 +22,32 @@ var errAbuseGuardRejected = errors.New("destination rejected by abuse guard")
 // also limits memory amplification in third-party sniffers on malformed UDP.
 const maxUDPSniffBytes = 64 * 1024
 
-type hy2StreamUsers struct {
-	users sync.Map
+type hy2StreamEntry struct {
+	user         string
+	uid          int
+	sourceIP     string
+	stats        *server.StreamStats
+	mu           sync.Mutex
+	sniffProto   string
+	rejectReason string
 }
 
-func (t *hy2StreamUsers) Store(stream server.HyStream, user string) {
-	t.users.Store(stream, user)
+type hy2StreamUsers struct {
+	users sync.Map // map[server.HyStream]*hy2StreamEntry
+}
+
+func (t *hy2StreamUsers) Store(stream server.HyStream, stats *server.StreamStats, sourceIP string, uid int) {
+	entry := &hy2StreamEntry{
+		user:     authUser(stats.AuthID),
+		uid:      uid,
+		sourceIP: sourceIP,
+		stats:    stats,
+	}
+	t.users.Store(stream, entry)
+}
+
+func (t *hy2StreamUsers) StoreUserOnly(stream server.HyStream, user string) {
+	t.users.Store(stream, &hy2StreamEntry{user: user})
 }
 
 func (t *hy2StreamUsers) Load(stream server.HyStream) (string, bool) {
@@ -35,11 +55,27 @@ func (t *hy2StreamUsers) Load(stream server.HyStream) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return value.(string), true
+	return value.(*hy2StreamEntry).user, true
+}
+
+func (t *hy2StreamUsers) LoadEntry(stream server.HyStream) (*hy2StreamEntry, bool) {
+	value, ok := t.users.Load(stream)
+	if !ok {
+		return nil, false
+	}
+	return value.(*hy2StreamEntry), true
+}
+
+func (t *hy2StreamUsers) Take(stream server.HyStream) (*hy2StreamEntry, bool) {
+	value, ok := t.users.LoadAndDelete(stream)
+	if !ok {
+		return nil, false
+	}
+	return value.(*hy2StreamEntry), true
 }
 
 func (t *hy2StreamUsers) Delete(stream server.HyStream) {
-	t.users.Delete(stream)
+	_, _ = t.Take(stream)
 }
 
 type policyRequestHook struct {
@@ -86,16 +122,46 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 	if err != nil {
 		return putback, err
 	}
-	user, hasUser := h.streams.Load(stream)
-	if err := h.enforcePanelRules(limit, user, "tcp", *reqAddr, putback); err != nil {
-		return putback, err
+	var entry *hy2StreamEntry
+	user := ""
+	hasUser := false
+	if h.streams != nil {
+		if loaded, ok := h.streams.LoadEntry(stream); ok {
+			entry = loaded
+			user = loaded.user
+			hasUser = user != ""
+		}
+	}
+	sniffProto := detectHy2PayloadProtocol("tcp", putback)
+	if entry != nil && sniffProto != "" {
+		entry.mu.Lock()
+		entry.sniffProto = sniffProto
+		entry.mu.Unlock()
+	}
+	if reason, ruleErr := h.enforcePanelRules(limit, user, "tcp", *reqAddr, putback); ruleErr != nil {
+		if entry != nil {
+			entry.mu.Lock()
+			entry.rejectReason = reason
+			entry.mu.Unlock()
+		}
+		return putback, ruleErr
 	}
 	if limit.AbuseGuardEnabled() {
 		if !hasUser {
+			if entry != nil {
+				entry.mu.Lock()
+				entry.rejectReason = "abuse:missing_owner"
+				entry.mu.Unlock()
+			}
 			return putback, fmt.Errorf("%w: missing authenticated stream owner", errAbuseGuardRejected)
 		}
 		decision := limit.CheckOutbound(format.UserTag(h.tag, user), *reqAddr)
 		if decision.Reject {
+			if entry != nil {
+				entry.mu.Lock()
+				entry.rejectReason = "abuse:" + decision.Reason
+				entry.mu.Unlock()
+			}
 			taguuid := format.UserTag(h.tag, user)
 			if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "abuse:"+decision.Reason); shouldLog {
 				h.logger.Warn("abuse guard rejected TCP request",
@@ -137,7 +203,7 @@ func (h *policyRequestHook) UDP(packets [][]byte, reqAddr *string) (bool, error)
 	}
 	// Check every held datagram; protocol rules must not miss later packets.
 	for _, data := range packets {
-		if err := h.enforcePanelRules(limit, "", "udp", *reqAddr, data); err != nil {
+		if _, err := h.enforcePanelRules(limit, "", "udp", *reqAddr, data); err != nil {
 			return true, err
 		}
 	}
@@ -157,7 +223,7 @@ func (h *policyRequestHook) runTCPDelegate(stream server.HyStream, reqAddr *stri
 	return nil, nil
 }
 
-func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, network, reqAddr string, firstPayload []byte) error {
+func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, network, reqAddr string, firstPayload []byte) (string, error) {
 	target := destinationHost(reqAddr)
 	if limit.CheckDomainRule(target) {
 		if user != "" {
@@ -171,7 +237,7 @@ func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, netw
 					zap.Int("suppressed", suppressed))
 			}
 		}
-		return fmt.Errorf("%w: %s", errPanelRuleRejected, target)
+		return "panel_domain", fmt.Errorf("%w: %s", errPanelRuleRejected, target)
 	}
 	if limit.HasProtocolRule("bittorrent") && looksLikeBitTorrent(network, firstPayload) {
 		if user != "" {
@@ -185,9 +251,9 @@ func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, netw
 					zap.Int("suppressed", suppressed))
 			}
 		}
-		return fmt.Errorf("%w: protocol bittorrent", errPanelRuleRejected)
+		return "panel_protocol:bittorrent", fmt.Errorf("%w: protocol bittorrent", errPanelRuleRejected)
 	}
-	return nil
+	return "", nil
 }
 
 func readTCPPrefix(stream server.HyStream, size int, timeout time.Duration) ([]byte, error) {
@@ -201,6 +267,33 @@ func readTCPPrefix(stream server.HyStream, size int, timeout time.Duration) ([]b
 		return buffer[:n], nil
 	}
 	return buffer, nil
+}
+
+func detectHy2PayloadProtocol(network string, payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	if looksLikeBitTorrent(network, payload) {
+		return "bittorrent"
+	}
+	if network == "tcp" {
+		if len(payload) >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
+			return "tls"
+		}
+		for _, method := range [][]byte{
+			[]byte("GET "), []byte("POST "), []byte("HEAD "), []byte("PUT "),
+			[]byte("DELETE "), []byte("OPTIONS "), []byte("CONNECT "), []byte("PATCH "),
+		} {
+			if bytes.HasPrefix(payload, method) {
+				return "http"
+			}
+		}
+	} else if network == "udp" {
+		if len(payload) >= 5 && (payload[0]&0xc0) == 0xc0 {
+			return "quic"
+		}
+	}
+	return ""
 }
 
 func looksLikeBitTorrent(network string, payload []byte) bool {
