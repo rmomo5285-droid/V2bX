@@ -25,6 +25,7 @@ const maxUDPSniffBytes = 64 * 1024
 type hy2StreamEntry struct {
 	user         string
 	uid          int
+	nodeID       int
 	sourceIP     string
 	stats        *server.StreamStats
 	mu           sync.Mutex
@@ -36,10 +37,11 @@ type hy2StreamUsers struct {
 	users sync.Map // map[server.HyStream]*hy2StreamEntry
 }
 
-func (t *hy2StreamUsers) Store(stream server.HyStream, stats *server.StreamStats, sourceIP string, uid int) {
+func (t *hy2StreamUsers) Store(stream server.HyStream, stats *server.StreamStats, sourceIP string, uid, nodeID int) {
 	entry := &hy2StreamEntry{
 		user:     authUser(stats.AuthID),
 		uid:      uid,
+		nodeID:   nodeID,
 		sourceIP: sourceIP,
 		stats:    stats,
 	}

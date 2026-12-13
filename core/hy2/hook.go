@@ -33,12 +33,14 @@ func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamSta
 			sourceIP = h.EventLogger.deviceIP(stats.AuthID)
 		}
 		uid := 0
+		nodeID := 0
 		if l, err := limiter.GetLimiter(h.Tag); err == nil {
+			nodeID = l.NodeID
 			if v, ok := l.UserLimitInfo.Load(format.UserTag(h.Tag, authUser(stats.AuthID))); ok {
 				uid = v.(*limiter.UserLimitInfo).UID
 			}
 		}
-		h.StreamUsers.Store(stream, stats, sourceIP, uid)
+		h.StreamUsers.Store(stream, stats, sourceIP, uid, nodeID)
 	}
 }
 
@@ -90,11 +92,15 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 
 	// Tx is client upload in the upstream copy loop and includes the bytes
 	// successfully replayed by the request hook's fast-open path.
-	limit, err := limiter.GetLimiter(h.Tag)
-	if err != nil {
-		return
+	nodeID := entry.nodeID
+	if nodeID == 0 {
+		limit, err := limiter.GetLimiter(h.Tag)
+		if err != nil {
+			return
+		}
+		nodeID = limit.NodeID
 	}
-	event, ok := accesslog.NewDetailedEvent(limit.NodeID, entry.uid, sourceIP, "tcp", target, accesslog.Details{
+	event, ok := accesslog.NewDetailedEvent(nodeID, entry.uid, sourceIP, "tcp", target, accesslog.Details{
 		StartTime:      stats.InitialTime,
 		OrigDestIP:     origIP,
 		Action:         action,
