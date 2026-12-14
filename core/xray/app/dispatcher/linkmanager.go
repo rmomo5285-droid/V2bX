@@ -3,8 +3,10 @@ package dispatcher
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
 )
@@ -44,6 +46,7 @@ func (f *trackedLink) finishAfter(stats *xrayConnStats) {
 // LinkManager owns the direct and mux dispatches for one authenticated user.
 type LinkManager struct {
 	mu      sync.Mutex
+	user    *protocol.MemoryUser
 	retired bool
 	links   map[*trackedLink]struct{}
 }
@@ -96,12 +99,30 @@ func (m *LinkManager) CloseAll(ctx context.Context) error {
 	return nil
 }
 
-func (d *DefaultDispatcher) ActivateUser(email string) {
-	value, _ := d.LinkManagers.LoadOrStore(email, &LinkManager{})
-	manager := value.(*LinkManager)
-	manager.mu.Lock()
-	manager.retired = false
-	manager.mu.Unlock()
+func (d *DefaultDispatcher) ActivateUser(user *protocol.MemoryUser) error {
+	next := &LinkManager{user: user}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	for {
+		value, loaded := d.LinkManagers.LoadOrStore(user.Email, next)
+		if !loaded {
+			return nil
+		}
+		previous := value.(*LinkManager)
+		previous.mu.Lock()
+		sameActiveUser := previous.user == user && !previous.retired
+		previous.mu.Unlock()
+		if sameActiveUser {
+			return nil
+		}
+		if err := previous.CloseAll(ctx); err != nil {
+			return err
+		}
+		if d.LinkManagers.CompareAndSwap(user.Email, previous, next) {
+			return nil
+		}
+	}
 }
 
 // RetireUser stops new dispatches and waits for active outbound copies to
@@ -119,9 +140,12 @@ func (d *DefaultDispatcher) RetireUser(ctx context.Context, email string) error 
 	return nil
 }
 
-func (d *DefaultDispatcher) trackUserLink(ctx context.Context, email string, link *transport.Link) *trackedLink {
-	if value, ok := d.LinkManagers.Load(email); ok {
-		return value.(*LinkManager).add(ctx, *link)
+func (d *DefaultDispatcher) trackUserLink(ctx context.Context, user *protocol.MemoryUser, link *transport.Link) *trackedLink {
+	if value, ok := d.LinkManagers.Load(user.Email); ok {
+		manager := value.(*LinkManager)
+		if manager.user == user {
+			return manager.add(ctx, *link)
+		}
 	}
 	return nil
 }

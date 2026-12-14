@@ -55,3 +55,11 @@ Dedicated archive and response-bound tests are run from the main module in CI.
 The local QUIC fork also omits raw header/trailer values and invalid URL paths
 from validation errors; privacy regressions cover malformed Authorization values.
 See `docs/codeql-review-20261103.md` for contextual findings that remain open.
+
+## Hysteria authenticated UDP policy
+
+`hysteria/` retains core v2.13.0 and its MIT license. The optional
+`AuthenticatedRequestHook` runs device checks and authenticated UDP association
+and packet policies before forwarding. Existing RequestHook implementations
+remain compatible. See `hysteria/README.v2bx.md` for the patch boundary and root
+module test command.

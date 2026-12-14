@@ -108,97 +108,105 @@ func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapte
 	}
 	ip := m.Source.Addr.String()
 	outTag, isBlock := outboundInfo(matchOutbound)
-	if b, r := l.CheckLimit(taguuid, ip, true, true); r {
+	lease, rejected := l.AdmitDevice(taguuid, ip)
+	if rejected {
 		recordRejectedDestination(l, taguuid, m, "tcp", "device_limit", outTag)
-		conn.Close()
-		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "connection_or_device_limit"); shouldLog {
-			log.Error(fmt.Sprintf(
-				"Rejected user %s source %s: reason=connection_or_device_limit suppressed=%d",
-				m.User, ip, suppressed))
-		}
+		_ = conn.Close()
+		logDeviceRejection(l, taguuid, ip)
 		return rejectedConn{conn}
-	} else if b != nil {
-		conn = rate.NewConnRateLimiter(conn, b)
 	}
-	if l != nil {
-		destStr := m.Destination.AddrString()
-		if m.Domain != "" && !m.Destination.IsFqdn() {
-			destStr = m.Domain
+	accepted := false
+	defer func() {
+		if !accepted {
+			lease.Close()
 		}
-		destination := m.Destination.String()
-		protocol := m.Protocol
-		if isBlock {
-			recordRejectedDestination(l, taguuid, m, "tcp", "route_block", outTag)
-			conn.Close()
-			return rejectedConn{conn}
+	}()
+	bucket, rejected := l.CheckLimit(taguuid, ip, true, false)
+	if rejected {
+		_ = conn.Close()
+		return rejectedConn{conn}
+	}
+	if bucket != nil {
+		conn = rate.NewConnRateLimiter(conn, bucket)
+	}
+	destStr := m.Destination.AddrString()
+	if m.Domain != "" && !m.Destination.IsFqdn() {
+		destStr = m.Domain
+	}
+	destination := m.Destination.String()
+	protocol := m.Protocol
+	if isBlock {
+		recordRejectedDestination(l, taguuid, m, "tcp", "route_block", outTag)
+		conn.Close()
+		return rejectedConn{conn}
+	}
+	if reason, reject := limiter.CheckSafetyDestination("tcp", destination); reject {
+		recordRejectedDestination(l, taguuid, m, "tcp", "safety:"+reason, outTag)
+		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "safety:"+reason); shouldLog {
+			log.Error(fmt.Sprintf(
+				"Node safety rule rejected user %s target %s: reason=%s suppressed=%d",
+				l.UserLabel(taguuid),
+				destination,
+				reason,
+				suppressed))
 		}
-		if reason, reject := limiter.CheckSafetyDestination("tcp", destination); reject {
+		conn.Close()
+		return rejectedConn{conn}
+	}
+	if m.Domain != "" {
+		if reason, reject := limiter.CheckSafetyDestination("tcp", net.JoinHostPort(m.Domain, "443")); reject {
 			recordRejectedDestination(l, taguuid, m, "tcp", "safety:"+reason, outTag)
-			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "safety:"+reason); shouldLog {
+			conn.Close()
+			return rejectedConn{conn}
+		}
+	}
+	if l.CheckDomainRule(destStr) {
+		recordRejectedDestination(l, taguuid, m, "tcp", "panel_domain", outTag)
+		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_domain"); shouldLog {
+			log.Error(fmt.Sprintf(
+				"Panel rule rejected user %s target %s: reason=panel_domain suppressed=%d",
+				l.UserLabel(taguuid),
+				destStr,
+				suppressed))
+		}
+		conn.Close()
+		return rejectedConn{conn}
+	}
+	if len(protocol) != 0 {
+		if l.CheckProtocolRule(protocol) {
+			recordRejectedDestination(l, taguuid, m, "tcp", "panel_protocol:"+protocol, outTag)
+			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_protocol:"+protocol); shouldLog {
 				log.Error(fmt.Sprintf(
-					"Node safety rule rejected user %s target %s: reason=%s suppressed=%d",
-					m.User,
-					destination,
-					reason,
+					"Panel protocol rule rejected user %s target %s: reason=panel_protocol suppressed=%d",
+					l.UserLabel(taguuid),
+					protocol,
 					suppressed))
 			}
 			conn.Close()
 			return rejectedConn{conn}
 		}
-		if m.Domain != "" {
-			if reason, reject := limiter.CheckSafetyDestination("tcp", net.JoinHostPort(m.Domain, "443")); reject {
-				recordRejectedDestination(l, taguuid, m, "tcp", "safety:"+reason, outTag)
-				conn.Close()
-				return rejectedConn{conn}
-			}
+	}
+	if decision := l.CheckOutboundNetwork(taguuid, "tcp", m.Destination.String()); decision.Reject {
+		recordRejectedDestination(l, taguuid, m, "tcp", "abuse:"+decision.Reason, outTag)
+		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "abuse:"+decision.Reason); shouldLog {
+			log.Error(fmt.Sprintf(
+				"Abuse guard rejected user %s target %s: reason=%s count=%d blocked_until=%s suppressed=%d",
+				l.UserLabel(taguuid),
+				m.Destination.String(),
+				decision.Reason,
+				decision.Count,
+				decision.BlockedUntil.UTC().Format(time.RFC3339),
+				suppressed))
 		}
-		if l.CheckDomainRule(destStr) {
-			recordRejectedDestination(l, taguuid, m, "tcp", "panel_domain", outTag)
-			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_domain"); shouldLog {
-				log.Error(fmt.Sprintf(
-					"Panel rule rejected user %s target %s: reason=panel_domain suppressed=%d",
-					m.User,
-					destStr,
-					suppressed))
-			}
-			conn.Close()
-			return rejectedConn{conn}
-		}
-		if len(protocol) != 0 {
-			if l.CheckProtocolRule(protocol) {
-				recordRejectedDestination(l, taguuid, m, "tcp", "panel_protocol:"+protocol, outTag)
-				if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_protocol:"+protocol); shouldLog {
-					log.Error(fmt.Sprintf(
-						"Panel protocol rule rejected user %s target %s: reason=panel_protocol suppressed=%d",
-						m.User,
-						protocol,
-						suppressed))
-				}
-				conn.Close()
-				return rejectedConn{conn}
-			}
-		}
-		if decision := l.CheckOutbound(taguuid, m.Destination.String()); decision.Reject {
-			recordRejectedDestination(l, taguuid, m, "tcp", "abuse:"+decision.Reason, outTag)
-			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "abuse:"+decision.Reason); shouldLog {
-				log.Error(fmt.Sprintf(
-					"Abuse guard rejected user %s target %s: reason=%s count=%d blocked_until=%s suppressed=%d",
-					m.User,
-					m.Destination.String(),
-					decision.Reason,
-					decision.Count,
-					decision.BlockedUntil.UTC().Format(time.RFC3339),
-					suppressed))
-			}
-			conn.Close()
-			return rejectedConn{conn}
-		}
+		conn.Close()
+		return rejectedConn{conn}
 	}
 	t := counter.LoadOrCreate(&h.counter, m.Inbound)
-	return trackConnection(conn, l, t.GetCounter(m.User), m, outTag, h)
+	accepted = true
+	return trackConnection(conn, l, t.GetCounter(m.User), m, outTag, h, lease)
 }
 
-func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn, m adapter.InboundContext, _ adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
+func (h *HookServer) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, m adapter.InboundContext, _ adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
 	l, err := limiter.GetLimiter(m.Inbound)
 	if err != nil {
 		log.Warn("get limiter for ", m.Inbound, " error: ", err)
@@ -216,92 +224,45 @@ func (h *HookServer) RoutedPacketConnection(_ context.Context, conn N.PacketConn
 		}
 	}
 	outTag, isBlock := outboundInfo(matchOutbound)
-	if b, r := l.CheckLimit(taguuid, ip, false, false); r {
-		recordRejectedDestination(l, taguuid, m, "udp", "device_limit", outTag)
-		conn.Close()
-		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "connection_or_device_limit"); shouldLog {
-			log.Error(fmt.Sprintf(
-				"Rejected user %s source %s: reason=connection_or_device_limit suppressed=%d",
-				m.User, ip, suppressed))
-		}
+	if isBlock {
+		recordRejectedDestination(l, taguuid, m, "udp", "route_block", outTag)
+		_ = conn.Close()
 		return rejectedPacketConn{conn}
-	} else if b != nil {
-		//conn = rate.NewPacketConnCounter(conn, b)
 	}
-	if l != nil {
-		destStr := m.Destination.AddrString()
-		if m.Domain != "" && !m.Destination.IsFqdn() {
-			destStr = m.Domain
-		}
-		destination := m.Destination.String()
-		protocol := m.Protocol
-		if isBlock {
-			recordRejectedDestination(l, taguuid, m, "udp", "route_block", outTag)
-			conn.Close()
-			return rejectedPacketConn{conn}
-		}
-		if reason, reject := limiter.CheckSafetyDestination("udp", destination); reject {
-			recordRejectedDestination(l, taguuid, m, "udp", "safety:"+reason, outTag)
-			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "safety:"+reason); shouldLog {
-				log.Error(fmt.Sprintf(
-					"Node safety rule rejected user %s target %s: reason=%s suppressed=%d",
-					m.User,
-					destination,
-					reason,
-					suppressed))
-			}
-			conn.Close()
-			return rejectedPacketConn{conn}
-		}
-		if m.Domain != "" {
-			if reason, reject := limiter.CheckSafetyDestination("udp", net.JoinHostPort(m.Domain, "443")); reject {
-				recordRejectedDestination(l, taguuid, m, "udp", "safety:"+reason, outTag)
-				conn.Close()
-				return rejectedPacketConn{conn}
-			}
-		}
-		if l.CheckDomainRule(destStr) {
-			recordRejectedDestination(l, taguuid, m, "udp", "panel_domain", outTag)
-			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_domain"); shouldLog {
-				log.Error(fmt.Sprintf(
-					"Panel rule rejected user %s target %s: reason=panel_domain suppressed=%d",
-					m.User,
-					destStr,
-					suppressed))
-			}
-			conn.Close()
-			return rejectedPacketConn{conn}
-		}
-		if len(protocol) != 0 {
-			if l.CheckProtocolRule(protocol) {
-				recordRejectedDestination(l, taguuid, m, "udp", "panel_protocol:"+protocol, outTag)
-				if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_protocol:"+protocol); shouldLog {
-					log.Error(fmt.Sprintf(
-						"Panel protocol rule rejected user %s target %s: reason=panel_protocol suppressed=%d",
-						m.User,
-						protocol,
-						suppressed))
-				}
-				conn.Close()
-				return rejectedPacketConn{conn}
-			}
-		}
-		if decision := l.CheckOutbound(taguuid, m.Destination.String()); decision.Reject {
-			recordRejectedDestination(l, taguuid, m, "udp", "abuse:"+decision.Reason, outTag)
-			if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "abuse:"+decision.Reason); shouldLog {
-				log.Error(fmt.Sprintf(
-					"Abuse guard rejected user %s target %s: reason=%s count=%d blocked_until=%s suppressed=%d",
-					m.User,
-					m.Destination.String(),
-					decision.Reason,
-					decision.Count,
-					decision.BlockedUntil.UTC().Format(time.RFC3339),
-					suppressed))
-			}
-			conn.Close()
-			return rejectedPacketConn{conn}
-		}
+	policy := newUDPPacketPolicy(ctx, l, taguuid, m, outTag)
+	if reason := policy.checkTarget(m.Destination, m.Domain, m.Protocol); reason != "" {
+		policy.logReject(m.Destination, reason)
+		recordRejectedDestination(l, taguuid, m, "udp", reason, outTag)
+		_ = conn.Close()
+		return rejectedPacketConn{conn}
+	}
+	lease, rejected := l.AdmitDevice(taguuid, ip)
+	if rejected {
+		recordRejectedDestination(l, taguuid, m, "udp", "device_limit", outTag)
+		_ = conn.Close()
+		logDeviceRejection(l, taguuid, ip)
+		return rejectedPacketConn{conn}
+	}
+	bucket, rejected := l.CheckLimit(taguuid, ip, false, false)
+	if rejected {
+		_ = conn.Close()
+		lease.Close()
+		return rejectedPacketConn{conn}
+	}
+	if decision := l.CheckOutboundNetwork(taguuid, "udp", m.Destination.String()); decision.Reject {
+		reason := "abuse:" + decision.Reason
+		policy.logReject(m.Destination, reason)
+		recordRejectedDestination(l, taguuid, m, "udp", reason, outTag)
+		_ = conn.Close()
+		lease.Close()
+		return rejectedPacketConn{conn}
 	}
 	t := counter.LoadOrCreate(&h.counter, m.Inbound)
-	return trackPacketConnection(conn, l, t.GetCounter(m.User), m, outTag, h)
+	return trackPacketConnection(conn, l, t.GetCounter(m.User), m, outTag, h, policy, bucket, lease)
+}
+
+func logDeviceRejection(l *limiter.Limiter, user, source string) {
+	if shouldLog, suppressed := l.ShouldLogRejection(user, "connection_or_device_limit"); shouldLog {
+		log.Error(fmt.Sprintf("Rejected user %s source %s: reason=connection_or_device_limit suppressed=%d", l.UserLabel(user), source, suppressed))
+	}
 }

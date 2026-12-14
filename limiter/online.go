@@ -1,8 +1,9 @@
 package limiter
 
 import (
+	"container/list"
 	"net/netip"
-	"sync"
+	"time"
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/accesslog"
@@ -14,57 +15,195 @@ type deviceState struct {
 	qualified bool
 }
 
+// The panel reports aggregate counts, which can still include a just-closed
+// local connection. Remember one last IP per user briefly so normal reconnects
+// do not fail until the next panel refresh. This never relaxes the local cap.
+type recentDevice struct {
+	key     deviceKey
+	expires time.Time
+}
+
+type recentDevices struct {
+	users map[string]*list.Element
+	order list.List
+}
+
+func (r *recentDevices) remove(user string) {
+	if element := r.users[user]; element != nil {
+		delete(r.users, user)
+		r.order.Remove(element)
+	}
+}
+
+func (r *recentDevices) remember(key deviceKey, now time.Time) {
+	for oldest := r.order.Front(); oldest != nil; oldest = r.order.Front() {
+		if now.Before(oldest.Value.(recentDevice).expires) {
+			break
+		}
+		r.remove(oldest.Value.(recentDevice).key.user)
+	}
+	r.remove(key.user)
+	if r.users == nil {
+		r.users = make(map[string]*list.Element)
+	}
+	if len(r.users) >= defaultMaxTrackedUsers {
+		r.remove(r.order.Front().Value.(recentDevice).key.user)
+	}
+	r.users[key.user] = r.order.PushBack(recentDevice{key: key, expires: now.Add(time.Minute)})
+}
+
+func (r *recentDevices) contains(key deviceKey, now time.Time) bool {
+	if element := r.users[key.user]; element != nil {
+		device := element.Value.(recentDevice)
+		if !now.Before(device.expires) {
+			r.remove(key.user)
+			return false
+		}
+		return device.key == key
+	}
+	return false
+}
+
 // DeviceLease represents one accepted connection/session. Multiple connections
 // from one source IP share an entry; snapshots never consume that entry.
 type DeviceLease struct {
-	once    sync.Once
 	limiter *Limiter
+	user    string
 	key     deviceKey
 	state   *deviceState
 }
 
 func (l *Limiter) AcquireDevice(user, source string) *DeviceLease {
+	lease, _ := l.acquireDevice(user, source, false)
+	return lease
+}
+
+// AdmitDevice checks the per-user device cap and reserves the source IP in one operation.
+func (l *Limiter) AdmitDevice(user, source string) (*DeviceLease, bool) {
+	return l.acquireDevice(user, source, true)
+}
+
+func (l *Limiter) acquireDevice(user, source string, enforce bool) (*DeviceLease, bool) {
 	ip, err := netip.ParseAddr(source)
 	if err != nil {
-		return nil
+		return nil, enforce
 	}
 	l.userStateMu.RLock()
 	defer l.userStateMu.RUnlock()
 	v, ok := l.UserLimitInfo.Load(user)
 	if !ok {
-		return nil
+		return nil, true
 	}
-	key := deviceKey{user, ip.Unmap().String()}
+	info := v.(*UserLimitInfo)
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	key := deviceKey{user, ip.WithZone("").Unmap().String()}
 	l.onlineMu.Lock()
 	defer l.onlineMu.Unlock()
+	if enforce && !l.canAdmitDevice(key, info, 0) {
+		return nil, true
+	}
+	return &DeviceLease{limiter: l, user: user, key: key, state: l.addDevice(key, info.UID)}, false
+}
+
+func (l *Limiter) canAdmitDevice(key deviceKey, info *UserLimitInfo, replacing int) bool {
+	if info.DeviceLimit <= 0 || l.devices[key] != nil {
+		return true
+	}
+	localCount := l.deviceCounts[key.user] - replacing
+	panelCount := l.AliveList[info.UID] - replacing
+	if localCount < info.DeviceLimit && l.recentDevices.contains(key, time.Now()) {
+		panelCount--
+	}
+	return max(localCount, panelCount) < info.DeviceLimit
+}
+
+func (l *Limiter) addDevice(key deviceKey, uid int) *deviceState {
 	if l.devices == nil {
 		l.devices = make(map[deviceKey]*deviceState)
+		l.deviceCounts = make(map[string]int)
 	}
 	state := l.devices[key]
 	if state == nil {
-		state = &deviceState{uid: v.(*UserLimitInfo).UID, qualified: l.OnlineMinTraffic <= 0}
+		state = &deviceState{uid: uid, qualified: l.OnlineMinTraffic <= 0}
 		l.devices[key] = state
+		l.deviceCounts[key.user]++
 	}
 	state.refs++
-	return &DeviceLease{limiter: l, key: key, state: state}
+	return state
+}
+
+// Move transfers an existing lease to a new IP after an atomic device-limit check.
+func (d *DeviceLease) Move(source string) bool {
+	if d == nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(source)
+	if err != nil {
+		return false
+	}
+	l := d.limiter
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
+	value, ok := l.UserLimitInfo.Load(d.user)
+	if !ok {
+		return false
+	}
+	info := value.(*UserLimitInfo)
+	info.mu.Lock()
+	defer info.mu.Unlock()
+
+	key := deviceKey{d.user, ip.WithZone("").Unmap().String()}
+	l.onlineMu.Lock()
+	defer l.onlineMu.Unlock()
+	if d.state == nil || l.devices[d.key] != d.state {
+		return false
+	}
+	if d.key == key {
+		return true
+	}
+	replacing := 0
+	if d.state.refs == 1 {
+		replacing = 1
+	}
+	if !l.canAdmitDevice(key, info, replacing) {
+		return false
+	}
+	d.release(false)
+	d.key = key
+	d.state = l.addDevice(key, info.UID)
+	return true
 }
 
 func (d *DeviceLease) Close() {
 	if d == nil {
 		return
 	}
-	d.once.Do(func() {
-		l := d.limiter
-		l.onlineMu.Lock()
-		defer l.onlineMu.Unlock()
-		// Stale closes must not decrement a deleted/re-added user's state.
-		if l.devices[d.key] == d.state {
-			d.state.refs--
-			if d.state.refs == 0 {
-				delete(l.devices, d.key)
+	d.limiter.onlineMu.Lock()
+	defer d.limiter.onlineMu.Unlock()
+	d.release(true)
+}
+
+func (d *DeviceLease) release(remember bool) {
+	if d.state == nil {
+		return
+	}
+	l := d.limiter
+	// A stale lease cannot decrement a deleted and re-added user's device.
+	if l.devices[d.key] == d.state {
+		d.state.refs--
+		if d.state.refs == 0 {
+			if remember {
+				l.recentDevices.remember(d.key, time.Now())
+			}
+			delete(l.devices, d.key)
+			l.deviceCounts[d.user]--
+			if l.deviceCounts[d.user] == 0 {
+				delete(l.deviceCounts, d.user)
 			}
 		}
-	})
+	}
+	d.state = nil
 }
 
 func (l *Limiter) RecordAccess(user, source, network, target string) {

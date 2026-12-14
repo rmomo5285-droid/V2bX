@@ -18,6 +18,8 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -103,7 +105,7 @@ func TestXrayTrackLinkPreservesOutermostSizeStatWriterForSplice(t *testing.T) {
 	const splicedUpBytes = int64(4 * 1024 * 1024)     // 4 MiB simulated uplink
 
 	var d DefaultDispatcher
-	d.ActivateUser("xray-splice|vision-user")
+	d.ActivateUser(session.InboundFromContext(ctx).User)
 	inboundLink, outboundLink, lim, cs, err := d.getLink(ctx, dest)
 	if err != nil {
 		t.Fatal(err)
@@ -144,3 +146,45 @@ func TestXrayTrackLinkPreservesOutermostSizeStatWriterForSplice(t *testing.T) {
 
 var _ buf.Reader = (*onlineReader)(nil)
 var _ buf.TimeoutReader = (*onlineReader)(nil)
+
+type blockedTestHandler struct{ testHandler }
+
+func (*blockedTestHandler) GetOutbound() proxy.Outbound { return &blackhole.Handler{} }
+
+func TestXrayBlockedRouteDoesNotConsumeDeviceOrOutboundLimits(t *testing.T) {
+	limiter.Init()
+	const tag = "xray-blocked"
+	const user = tag + "|u"
+	l := limiter.AddLimiter(tag, &conf.LimitConfig{AbuseGuardConfig: &conf.AbuseGuardConfig{
+		Enable: true, MaxOutboundConnections: 1,
+	}}, []panel.UserInfo{{Id: 42, Uuid: "u", DeviceLimit: 1}}, nil)
+	t.Cleanup(func() { limiter.DeleteLimiter(tag) })
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Tag: tag, User: &protocol.MemoryUser{Email: user},
+		Source: net.TCPDestination(net.ParseAddress("198.51.100.1"), 12345),
+	})
+	dest := net.TCPDestination(net.ParseAddress("example.test"), 443)
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{OriginalTarget: dest, Target: dest}})
+	blockedCalls := 0
+	h := &blockedTestHandler{testHandler{during: func(link *transport.Link) {
+		blockedCalls++
+		lease, reject := l.AdmitDevice(user, "198.51.100.2")
+		if reject {
+			t.Fatal("blackhole route occupied a device slot")
+		}
+		lease.Close()
+		common.Close(link.Writer)
+		common.Interrupt(link.Reader)
+	}}}
+	d := &DefaultDispatcher{ohm: &testManager{handler: h}}
+	for range 2 {
+		reader, writer := pipe.New()
+		d.routedDispatch(ctx, &transport.Link{Reader: reader, Writer: writer}, dest, l, "")
+	}
+	if blockedCalls != 2 {
+		t.Fatalf("blackhole handler ran %d times", blockedCalls)
+	}
+	if decision := l.CheckOutboundNetwork(user, "tcp", "example.test:443"); decision.Reject {
+		t.Fatalf("blackhole route consumed outbound quota: %+v", decision)
+	}
+}

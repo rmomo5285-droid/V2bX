@@ -29,24 +29,51 @@ func authUser(id string) string {
 }
 
 type hyDevice struct {
-	ip    string
-	lease *limiter.DeviceLease
+	ip       string
+	lease    *limiter.DeviceLease
+	identity *limiter.UserLimitInfo
 }
 
-func (l *serverLogger) trackDevice(authID, uuid string, addr net.Addr, limit *limiter.Limiter, create bool) {
+func (l *serverLogger) ownsIdentity(authID string, identity *limiter.UserLimitInfo) bool {
+	l.devicesMu.Lock()
+	defer l.devicesMu.Unlock()
+	device, ok := l.devices[authID]
+	return ok && device.identity == identity
+}
+
+func (l *serverLogger) trackDevice(authID, uuid string, addr net.Addr, limit *limiter.Limiter, create bool) bool {
 	ip := extractIPFromAddr(addr)
 	l.devicesMu.Lock()
 	defer l.devicesMu.Unlock()
 	if old, ok := l.devices[authID]; ok {
-		if old.ip == ip {
-			return
+		current, active := limit.UserLimitInfo.Load(format.UserTag(l.Tag, uuid))
+		if !active || current != old.identity {
+			return false
 		}
-		old.lease.Close()
+		if old.ip == ip {
+			return true
+		}
+		if !old.lease.Move(ip) {
+			return false
+		}
+		old.ip = ip
+		l.devices[authID] = old
+		return true
 	} else if !create {
-		return
+		return false
 	}
 	if l.devices == nil {
 		l.devices = make(map[string]hyDevice)
 	}
-	l.devices[authID] = hyDevice{ip: ip, lease: limit.AcquireDevice(format.UserTag(l.Tag, uuid), ip)}
+	lease, reject := limit.AdmitDevice(format.UserTag(l.Tag, uuid), ip)
+	if reject {
+		return false
+	}
+	current, active := limit.UserLimitInfo.Load(format.UserTag(l.Tag, uuid))
+	if !active {
+		lease.Close()
+		return false
+	}
+	l.devices[authID] = hyDevice{ip: ip, lease: lease, identity: current.(*limiter.UserLimitInfo)}
+	return true
 }

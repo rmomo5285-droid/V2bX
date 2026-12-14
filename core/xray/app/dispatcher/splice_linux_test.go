@@ -65,7 +65,7 @@ func TestXrayKernelSpliceAccountsRealTCPBytes(t *testing.T) {
 	target := net.TCPDestination(net.ParseAddress("example.com"), 443)
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{OriginalTarget: target, Target: target, CanSpliceCopy: 1}})
 	var d DefaultDispatcher
-	d.ActivateUser(user)
+	d.ActivateUser(session.InboundFromContext(ctx).User)
 	in, out, limit, stats, err := d.getLink(ctx, target)
 	if err != nil {
 		t.Fatal(err)

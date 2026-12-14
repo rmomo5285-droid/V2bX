@@ -186,10 +186,12 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 		if err != nil {
 			return 0, err
 		}
-		c.dispatcher.ActivateUser(mUser.Email)
 		err = man.AddUser(context.Background(), mUser)
 		if err != nil {
 			return 0, err
+		}
+		if err := c.dispatcher.ActivateUser(mUser); err != nil {
+			return 0, fmt.Errorf("activate Xray user: %w", err)
 		}
 	}
 	return len(users), nil

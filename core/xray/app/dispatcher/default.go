@@ -48,6 +48,7 @@ type cachedReader struct {
 func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
 	if err != nil {
+		buf.ReleaseMulti(mb)
 		return err
 	}
 	r.Lock()
@@ -99,9 +100,7 @@ func (r *cachedReader) Interrupt() {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
@@ -230,7 +229,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, destination net.Destina
 		w, reject := limit.CheckLimit(user.Email,
 			sourceIP,
 			network == net.Network_TCP,
-			sessionInbound.Source.Network == net.Network_TCP)
+			false)
 		if reject {
 			limit.RecordAccessDetail(user.Email, sourceIP, xrayNetworkName(network), formatXrayDestinationTarget(destination), accesslog.Details{
 				StartTime:      cs.start,
@@ -240,7 +239,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, destination net.Destina
 				TrafficTracked: true,
 			})
 			if shouldLog, suppressed := limit.ShouldLogRejection(user.Email, "connection_or_device_limit"); shouldLog {
-				errors.LogInfo(ctx, "Rejected user ", user.Email,
+				errors.LogInfo(ctx, "Rejected user ", limit.UserLabel(user.Email),
 					" source ", sourceIP,
 					": reason=connection_or_device_limit suppressed=", suppressed)
 			}
@@ -248,9 +247,9 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, destination net.Destina
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
+			return nil, nil, nil, nil, errors.New("Limited user by conn or ip")
 		}
-		cs.flow = d.trackUserLink(ctx, user.Email, outboundLink)
+		cs.flow = d.trackUserLink(ctx, user, outboundLink)
 		if cs.flow == nil {
 			common.Interrupt(outboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
@@ -421,7 +420,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		w, reject := limit.CheckLimit(user.Email,
 			sourceIP,
 			destination.Network == net.Network_TCP,
-			sessionInbound.Source.Network == net.Network_TCP)
+			false)
 		if reject {
 			limit.RecordAccessDetail(user.Email, sourceIP, xrayNetworkName(destination.Network), formatXrayDestinationTarget(destination), accesslog.Details{
 				StartTime:      cs.start,
@@ -431,15 +430,15 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				TrafficTracked: true,
 			})
 			if shouldLog, suppressed := limit.ShouldLogRejection(user.Email, "connection_or_device_limit"); shouldLog {
-				errors.LogInfo(ctx, "Rejected user ", user.Email,
+				errors.LogInfo(ctx, "Rejected user ", limit.UserLabel(user.Email),
 					" source ", sourceIP,
 					": reason=connection_or_device_limit suppressed=", suppressed)
 			}
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("Limited ", user.Email, " by conn or ip")
+			return errors.New("Limited user by conn or ip")
 		}
-		cs.flow = d.trackUserLink(ctx, user.Email, outbound)
+		cs.flow = d.trackUserLink(ctx, user, outbound)
 		if cs.flow == nil {
 			common.Interrupt(outbound.Writer)
 			common.Interrupt(outbound.Reader)
@@ -455,8 +454,12 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 
 		ts := t.GetCounter(user.Email)
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter, Conn: &cs.down}
+		timeoutReader, ok := outbound.Reader.(buf.TimeoutReader)
+		if !ok {
+			timeoutReader = &buf.TimeoutWrapperReader{Reader: outbound.Reader}
+		}
 		outbound.Reader = &CounterReader{
-			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
+			Reader:  timeoutReader,
 			Counter: &ts.UpCounter,
 			Conn:    &cs.up,
 		}
@@ -621,7 +624,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "safety:"+reason); shouldLog {
 					errors.LogError(ctx, fmt.Sprintf(
 						"Node safety rule rejected user %s target %s: reason=%s suppressed=%d",
-						userEmail,
+						l.UserLabel(userEmail),
 						destinationKey,
 						reason,
 						suppressed))
@@ -647,7 +650,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "panel_domain"); shouldLog {
 					errors.LogError(ctx, fmt.Sprintf(
 						"Panel rule rejected user %s target %s: reason=panel_domain suppressed=%d",
-						userEmail,
+						l.UserLabel(userEmail),
 						destStr,
 						suppressed))
 				}
@@ -661,7 +664,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 					if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "panel_protocol:"+protocol); shouldLog {
 						errors.LogError(ctx, fmt.Sprintf(
 							"Panel protocol rule rejected user %s target %s: reason=panel_protocol suppressed=%d",
-							userEmail,
+							l.UserLabel(userEmail),
 							protocol,
 							suppressed))
 					}
@@ -669,22 +672,6 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 					common.Interrupt(link.Reader)
 					return
 				}
-			}
-			if decision := l.CheckOutbound(userEmail, destinationKey); decision.Reject {
-				recordReject("abuse:" + decision.Reason)
-				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "abuse:"+decision.Reason); shouldLog {
-					errors.LogError(ctx, fmt.Sprintf(
-						"Abuse guard rejected user %s target %s: reason=%s count=%d blocked_until=%s suppressed=%d",
-						userEmail,
-						destinationKey,
-						decision.Reason,
-						decision.Count,
-						decision.BlockedUntil.UTC().Format(time.RFC3339),
-						suppressed))
-				}
-				common.Close(link.Writer)
-				common.Interrupt(link.Reader)
-				return
 			}
 		}
 	}
@@ -758,6 +745,56 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				TrafficTracked: true,
 			})
 		} else {
+			device, reject := l.AdmitDevice(userEmail, sourceIP)
+			if reject {
+				l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
+					StartTime: cs.start, OrigDestIP: origDestIP, Action: "reject", RejectReason: "device_limit",
+					SniffProtocol: protocol, CoreType: "xray", OutboundTag: outTag,
+				})
+				if logEvent, suppressed := l.ShouldLogRejection(userEmail, "device_limit"); logEvent {
+					errors.LogInfo(ctx, "Rejected user ", l.UserLabel(userEmail), " source ", sourceIP,
+						": reason=device_limit suppressed=", suppressed)
+				}
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+			if decision := l.CheckOutboundNetwork(userEmail, network, destinationKey); decision.Reject {
+				device.Close()
+				l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
+					StartTime:      cs.start,
+					OrigDestIP:     origDestIP,
+					Action:         "reject",
+					RejectReason:   "abuse:" + decision.Reason,
+					SniffProtocol:  protocol,
+					OutboundTag:    outTag,
+					CoreType:       "xray",
+					TrafficTracked: true,
+				})
+				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "abuse:"+decision.Reason); shouldLog {
+					errors.LogError(ctx, "Abuse guard rejected user ", l.UserLabel(userEmail),
+						" target ", destinationKey, ": reason=", decision.Reason, " count=", decision.Count,
+						" blocked_until=", decision.BlockedUntil.UTC().Format(time.RFC3339), " suppressed=", suppressed)
+				}
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+			if network == "udp" {
+				fallback := ob.Target
+				if !fallback.IsValid() {
+					fallback = destination
+				}
+				link.Reader = &udpPolicyReader{
+					Reader:    link.Reader,
+					ctx:       ctx,
+					limiter:   l,
+					fallback:  fallback,
+					userEmail: userEmail,
+					sourceIP:  sourceIP,
+					outTag:    outTag,
+				}
+			}
 			cs.linkDone = make(chan struct{})
 			targetIP, action, reason := origDestIP, "allow", ""
 			var dial *directDialResult
@@ -766,7 +803,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				ctx = context.WithValue(ctx, directDialKey{}, dial)
 			}
 			closed := make(chan struct{})
-			trackLink(ctx, link, l.AcquireDevice(userEmail, sourceIP), func() { close(closed) })
+			trackLink(ctx, link, device, func() { close(closed) })
 			report := func() {
 				defer close(cs.linkDone)
 				if dial != nil {

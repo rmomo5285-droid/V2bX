@@ -366,3 +366,6 @@ replace github.com/xtls/reality => github.com/wyx2685/REALITY v0.0.0-20261102081
 replace github.com/sagernet/sing => github.com/sagernet/sing v0.8.0-beta.10
 
 replace github.com/sagernet/quic-go => ./third_party/quic-go
+
+// Authenticated per-datagram policy hooks run before UDP forwarding.
+replace github.com/apernet/hysteria/core/v2 => ./third_party/hysteria

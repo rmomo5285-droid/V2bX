@@ -86,6 +86,8 @@ type policyRequestHook struct {
 	autoSniff server.RequestHook
 	streams   *hy2StreamUsers
 	logger    *zap.Logger
+	events    *serverLogger
+	auth      *V2bX
 }
 
 func newPolicyRequestHook(tag string, delegate server.RequestHook, streams *hy2StreamUsers, logger *zap.Logger) *policyRequestHook {
@@ -108,10 +110,10 @@ func (h *policyRequestHook) Check(isUDP bool, reqAddr string) bool {
 	if err != nil {
 		return true
 	}
-	if limit.AbuseGuardEnabled() || len(limit.ProtocolRulesSnapshot()) > 0 {
-		return true
-	}
-	return limit.HasDomainRules() && h.autoSniff.Check(isUDP, reqAddr)
+	// Always run the TCP hook so device and account policies can reject this
+	// stream synchronously, even when sniffing and abuse detection are disabled.
+	return !isUDP || limit.AbuseGuardEnabled() || len(limit.ProtocolRulesSnapshot()) > 0 ||
+		limit.HasDomainRules() && h.autoSniff.Check(isUDP, reqAddr)
 }
 
 func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte, error) {
@@ -132,6 +134,14 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 			entry = loaded
 			user = loaded.user
 			hasUser = user != ""
+		}
+	}
+	if hasUser && entry != nil && entry.sourceIP != "" {
+		if _, reject := limit.CheckLimit(format.UserTag(h.tag, user), entry.sourceIP, true, false); reject {
+			entry.mu.Lock()
+			entry.rejectReason = "device_limit"
+			entry.mu.Unlock()
+			return putback, fmt.Errorf("%w: device_limit", errAbuseGuardRejected)
 		}
 	}
 	sniffProto := detectHy2PayloadProtocol("tcp", putback)
@@ -157,7 +167,7 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 			}
 			return putback, fmt.Errorf("%w: missing authenticated stream owner", errAbuseGuardRejected)
 		}
-		decision := limit.CheckOutbound(format.UserTag(h.tag, user), *reqAddr)
+		decision := limit.CheckOutboundNetwork(format.UserTag(h.tag, user), "tcp", *reqAddr)
 		if decision.Reject {
 			if entry != nil {
 				entry.mu.Lock()
@@ -168,7 +178,7 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 			if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "abuse:"+decision.Reason); shouldLog {
 				h.logger.Warn("abuse guard rejected TCP request",
 					zap.String("tag", h.tag),
-					zap.String("uuid", user),
+					hy2UserLogField(h.tag, user),
 					zap.String("target", *reqAddr),
 					zap.String("reason", decision.Reason),
 					zap.Int("count", decision.Count),
@@ -233,7 +243,7 @@ func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, netw
 			if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "panel_domain"); shouldLog {
 				h.logger.Warn("panel rule rejected request",
 					zap.String("tag", h.tag),
-					zap.String("uuid", user),
+					hy2UserLogField(h.tag, user),
 					zap.String("network", network),
 					zap.String("target", target),
 					zap.Int("suppressed", suppressed))
@@ -247,7 +257,7 @@ func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, netw
 			if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "panel_protocol:bittorrent"); shouldLog {
 				h.logger.Warn("panel protocol rule rejected request",
 					zap.String("tag", h.tag),
-					zap.String("uuid", user),
+					hy2UserLogField(h.tag, user),
 					zap.String("network", network),
 					zap.String("protocol", "bittorrent"),
 					zap.Int("suppressed", suppressed))

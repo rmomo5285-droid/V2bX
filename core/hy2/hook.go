@@ -118,11 +118,15 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 }
 
 func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
+	authID := id
 	id = authUser(id)
+	var authenticatedUID int
 	if h.auth != nil {
 		h.auth.mutex.RLock()
 		defer h.auth.mutex.RUnlock()
-		if _, active := h.auth.usersMap[h.Tag][id]; !active {
+		var active bool
+		authenticatedUID, active = h.auth.usersMap[h.Tag][id]
+		if !active {
 			return false
 		}
 	}
@@ -133,11 +137,14 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		return false
 	}
 
-	userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(h.Tag, id))
-	if !ok {
+	identity, active := limiterinfo.UserLimitInfo.Load(format.UserTag(h.Tag, id))
+	if !active {
 		return false
 	}
-	if userLimit.(*limiter.UserLimitInfo).OverLimit.Swap(false) {
+	if h.auth != nil && identity.(*limiter.UserLimitInfo).UID != authenticatedUID {
+		return false
+	}
+	if h.EventLogger != nil && !h.EventLogger.ownsIdentity(authID, identity.(*limiter.UserLimitInfo)) {
 		return false
 	}
 	if decision := limiterinfo.CheckAbuseBlocked(format.UserTag(h.Tag, id)); decision.Reject {

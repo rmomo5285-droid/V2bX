@@ -13,11 +13,11 @@ import (
 	"github.com/InazumaV/V2bX/common/accesslog"
 	"github.com/InazumaV/V2bX/common/counter"
 	"github.com/InazumaV/V2bX/common/format"
+	"github.com/InazumaV/V2bX/common/rate"
 	"github.com/InazumaV/V2bX/limiter"
+	"github.com/juju/ratelimit"
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -85,14 +85,6 @@ type onlinePacketConn struct {
 }
 
 func (c *onlinePacketConn) Upstream() any { return c.PacketConn }
-
-func (c *onlinePacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	destination, err = c.PacketConn.ReadPacket(buffer)
-	if err == nil && destination.IsValid() {
-		c.recordTarget(destination.AddrString())
-	}
-	return destination, err
-}
 
 func (c *onlinePacketConn) recordTarget(host string) {
 	if host == "" {
@@ -174,7 +166,7 @@ func (f *flowLifetime) complete() {
 	close(f.done)
 }
 
-func trackConnection(conn net.Conn, l *limiter.Limiter, storage *counter.TrafficStorage, m adapter.InboundContext, outboundTag string, hook *HookServer) net.Conn {
+func trackConnection(conn net.Conn, l *limiter.Limiter, storage *counter.TrafficStorage, m adapter.InboundContext, outboundTag string, hook *HookServer, device *limiter.DeviceLease) net.Conn {
 	user := format.UserTag(m.Inbound, m.User)
 	source := m.Source.Addr.String()
 	target, origIP := extractSingTarget(m)
@@ -182,7 +174,6 @@ func trackConnection(conn net.Conn, l *limiter.Limiter, storage *counter.Traffic
 	start := time.Now()
 	var connUp, connDown atomic.Int64
 	result := new(singOutboundResult)
-	device := l.AcquireDevice(user, source)
 	flow := &flowLifetime{done: make(chan struct{}), finish: func() {
 		device.Close()
 		ip, action, reason := result.details(origIP)
@@ -202,7 +193,7 @@ func trackConnection(conn net.Conn, l *limiter.Limiter, storage *counter.Traffic
 	return counter.NewConnCounterWithConnStats(tracked, storage, &connUp, &connDown)
 }
 
-func trackPacketConnection(conn N.PacketConn, l *limiter.Limiter, storage *counter.TrafficStorage, m adapter.InboundContext, outboundTag string, hook *HookServer) N.PacketConn {
+func trackPacketConnection(conn N.PacketConn, l *limiter.Limiter, storage *counter.TrafficStorage, m adapter.InboundContext, outboundTag string, hook *HookServer, policy *udpPacketPolicy, bucket *ratelimit.Bucket, device *limiter.DeviceLease) N.PacketConn {
 	user := format.UserTag(m.Inbound, m.User)
 	source := m.Source.Addr.String()
 	target, origIP := extractSingTarget(m)
@@ -216,13 +207,12 @@ func trackPacketConnection(conn N.PacketConn, l *limiter.Limiter, storage *count
 		initialTargets[h] = struct{}{}
 	}
 	flow := &flowLifetime{done: make(chan struct{})}
-	device := l.AcquireDevice(user, source)
 	tracked := &onlinePacketConn{
-		PacketConn:         conn,
 		singOutboundResult: result,
 		flowLifetime:       flow,
 		targets:            initialTargets,
 	}
+	tracked.PacketConn = rate.NewPacketConnRateLimiter(conn, bucket, policy.checkPacket(tracked))
 	flow.finish = func() {
 		device.Close()
 		ip, action, reason := result.details(origIP)
