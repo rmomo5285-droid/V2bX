@@ -28,18 +28,22 @@ type Config struct {
 	BatchMaxBytes  int
 	FlushInterval  string
 	RequestTimeout string
-	// Telemetry is opt-in and uses a separate table/endpoint from connection logs.
+	// Telemetry is automatically enabled whenever AccessLog is enabled (unless
+	// TelemetryDisabled is true) and writes to a separate table or sibling endpoint.
 	TelemetryEnabled  bool
+	TelemetryDisabled bool
 	TelemetryTable    string
 	TelemetryEndpoint string
 }
 
-// ForTelemetry preserves the existing transport and credentials, but never
-// inserts accounting/heartbeat rows into the connection log table.
+// ForTelemetry preserves the existing transport and credentials, deriving a
+// sibling endpoint (e.g. /ingest -> /ingest-telemetry) or separate table
+// (node_telemetry) by default so nodes need no manual config edits.
 func (c Config) ForTelemetry() (Config, error) {
 	next := c
-	next.Enabled = c.TelemetryEnabled
+	next.Enabled = (c.Enabled || c.TelemetryEnabled) && !c.TelemetryDisabled
 	next.TelemetryEnabled = false
+	next.TelemetryDisabled = false
 	if !next.Enabled {
 		return next, nil
 	}
@@ -52,10 +56,26 @@ func (c Config) ForTelemetry() (Config, error) {
 			return Config{}, fmt.Errorf("telemetry requires a separate table")
 		}
 	} else {
-		if c.TelemetryEndpoint == "" || c.TelemetryEndpoint == c.Endpoint {
+		endpoint := strings.TrimSpace(c.TelemetryEndpoint)
+		if endpoint == "" {
+			u, err := url.Parse(c.Endpoint)
+			if err != nil || u.Host == "" {
+				return Config{}, fmt.Errorf("invalid access log endpoint for telemetry")
+			}
+			p := strings.TrimRight(u.Path, "/")
+			if p == "" {
+				u.Path = "/ingest-telemetry"
+			} else {
+				u.Path = p + "-telemetry"
+			}
+			u.RawQuery = ""
+			u.Fragment = ""
+			endpoint = u.String()
+		}
+		if endpoint == c.Endpoint {
 			return Config{}, fmt.Errorf("ingest telemetry requires a separate TelemetryEndpoint")
 		}
-		next.Endpoint = c.TelemetryEndpoint
+		next.Endpoint = endpoint
 	}
 	// The telemetry worker has its own small, bounded queue and one connection.
 	next.QueueCapacity = 2048

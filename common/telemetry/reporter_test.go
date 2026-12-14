@@ -19,10 +19,19 @@ func TestTelemetryReporterDeliversNDJSONAndRejectsSharedEndpoint(t *testing.T) {
 		Endpoint:          "https://logs.example.com/ingest",
 		Username:          "writer",
 		Password:          "secret",
-		TelemetryEnabled:  true,
 		TelemetryEndpoint: "https://logs.example.com/ingest",
 	}).ForTelemetry(); err == nil {
 		t.Fatal("expected telemetry to reject reusing connection log ingest endpoint")
+	}
+	derived, err := (accesslog.Config{
+		Enabled:  true,
+		Backend:  "ingest",
+		Endpoint: "https://logs.example.com/ingest",
+		Username: "writer",
+		Password: "secret",
+	}).ForTelemetry()
+	if err != nil || !derived.Enabled || derived.Endpoint != "https://logs.example.com/ingest-telemetry" {
+		t.Fatalf("expected auto-derived ingest-telemetry endpoint, got %+v err=%v", derived, err)
 	}
 
 	var mu sync.Mutex
