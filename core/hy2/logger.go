@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/InazumaV/V2bX/common/accesslog"
@@ -136,7 +137,7 @@ func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) 
 	if reason := detailedPolicyRejectionReason("tcp", reqAddr, err); reason != "" {
 		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
 			limiterinfo.RecordAccessDetail(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), "tcp", reqAddr, accesslog.Details{
-				Action: "reject", RejectReason: reason, CoreType: "hy2", TrafficTracked: true,
+				Action: "reject", RejectReason: reason, OrigDestIP: rejectedDestinationIP(err), CoreType: "hy2", TrafficTracked: true,
 			})
 			l.logRejection(limiterinfo, uuid, reason, "policy rejected TCP request",
 				zap.String("target", reqAddr), zap.String("reason", err.Error()))
@@ -146,7 +147,7 @@ func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) 
 	if errors.Is(err, errOutboundDialFailed) {
 		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
 			limiterinfo.RecordAccessDetail(format.UserTag(l.Tag, uuid), extractIPFromAddr(addr), "tcp", reqAddr, accesslog.Details{
-				Action: "error", RejectReason: "dial_error", CoreType: "hy2", TrafficTracked: true,
+				Action: "error", RejectReason: outboundDialErrorReason(err), CoreType: "hy2", TrafficTracked: true,
 			})
 		}
 		l.logger.Debug("TCP dial error", zap.String("addr", addr.String()), hy2UserLogField(l.Tag, uuid), zap.String("reqAddr", reqAddr), zap.Error(err))
@@ -188,7 +189,7 @@ func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, 
 	}
 	l.sessionsMu.Unlock()
 	if !stored {
-		l.emitUDPSession(limiterinfo, sess, "")
+		l.emitUDPSession(limiterinfo, sess, nil)
 	}
 }
 
@@ -210,7 +211,7 @@ func (l *serverLogger) UDPError(addr net.Addr, uuid string, sessionId uint32, er
 	reason := detailedPolicyRejectionReason("udp", sess.target, err)
 	if hasSess {
 		if limiterinfo, getErr := limiter.GetLimiter(l.Tag); getErr == nil {
-			l.emitUDPSession(limiterinfo, sess, reason)
+			l.emitUDPSession(limiterinfo, sess, err)
 		}
 	}
 	if reason != "" {
@@ -248,14 +249,14 @@ func (l *serverLogger) flushAuthUDPSessions(authID string) {
 		return
 	}
 	for _, sess := range pending {
-		l.emitUDPSession(limiterinfo, sess, "")
+		l.emitUDPSession(limiterinfo, sess, nil)
 	}
 }
 
-func (l *serverLogger) emitUDPSession(limiterinfo *limiter.Limiter, sess hyUDPSession, errReason string) {
+func (l *serverLogger) emitUDPSession(limiterinfo *limiter.Limiter, sess hyUDPSession, err error) {
 	reason := sess.rejectReason
 	if reason == "" {
-		reason = errReason
+		reason = detailedPolicyRejectionReason("udp", sess.target, err)
 	}
 	action := "allow"
 	if reason != "" {
@@ -265,6 +266,7 @@ func (l *serverLogger) emitUDPSession(limiterinfo *limiter.Limiter, sess hyUDPSe
 		StartTime:      sess.start,
 		Action:         action,
 		RejectReason:   reason,
+		OrigDestIP:     rejectedDestinationIP(err),
 		CoreType:       "hy2",
 		TrafficTracked: false,
 	})
@@ -304,6 +306,10 @@ func detailedPolicyRejectionReason(network, target string, err error) string {
 	}
 	switch {
 	case errors.Is(err, errSafetyRuleRejected):
+		var safety *limiter.DestinationSafetyError
+		if errors.As(err, &safety) {
+			return "safety:" + safety.Reason
+		}
 		if target != "" {
 			if sub, reject := limiter.CheckSafetyDestination(network, target); reject {
 				return "safety:" + sub
@@ -320,6 +326,34 @@ func detailedPolicyRejectionReason(network, target string, err error) string {
 	default:
 		return ""
 	}
+}
+
+// Only literal addresses from structured errors become dest_ip. Hostname-only
+// rejections never trigger a fresh DNS query just to enrich a log entry.
+func rejectedDestinationIP(err error) string {
+	var safety *limiter.DestinationSafetyError
+	if !errors.As(err, &safety) {
+		return ""
+	}
+	if ip := net.ParseIP(strings.Trim(destinationHost(safety.Target), "[]")); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+func outboundDialErrorReason(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "dial_timeout"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "connection_refused"
+	}
+	return "dial_error"
 }
 
 func initLogger(logLevel string, logFormat string, output string) (*zap.Logger, error) {

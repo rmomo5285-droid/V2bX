@@ -15,6 +15,7 @@ import (
 
 type outboundStub struct {
 	tcpCalls  []string
+	tcpErr    error
 	udpCalls  []string
 	udpConn   *udpConnStub
 	udpDenied string
@@ -29,6 +30,9 @@ func (o *outboundStub) CheckUDP(reqAddr string) error {
 
 func (o *outboundStub) TCP(reqAddr string) (net.Conn, error) {
 	o.tcpCalls = append(o.tcpCalls, reqAddr)
+	if o.tcpErr != nil {
+		return nil, o.tcpErr
+	}
 	left, right := net.Pipe()
 	_ = right.Close()
 	return left, nil
@@ -120,6 +124,21 @@ func TestPanelRuleOutboundAllowsUnmatchedTCP(t *testing.T) {
 	}
 }
 
+func TestPanelRuleOutboundPreservesResolvedSafetyRejection(t *testing.T) {
+	o, stub := newPanelRuleOutboundForTest(t, panel.Rules{})
+	guard := &safeResolvedPluggableOutbound{}
+	stub.tcpErr = guard.checkResolved("tcp", &outbounds.AddrEx{
+		Host: "rebind.example", Port: 443,
+		ResolveInfo: &outbounds.ResolveInfo{IPv4: net.ParseIP("169.254.169.254")},
+	})
+	_, err := o.TCP("rebind.example:443")
+	var safety *limiter.DestinationSafetyError
+	if !errors.Is(err, errSafetyRuleRejected) || errors.Is(err, errOutboundDialFailed) ||
+		!errors.As(err, &safety) || safety.Target != "169.254.169.254:443" {
+		t.Fatalf("outer outbound lost safety rejection or treated it as a dial failure: %v", err)
+	}
+}
+
 func TestPanelRuleOutboundRejectsPrivateTargetsAndSMTP(t *testing.T) {
 	o, stub := newPanelRuleOutboundForTest(t, panel.Rules{})
 	for _, target := range []string{"127.0.0.1:443", "169.254.169.254:80", "[fc00::1]:443", "198.51.100.10:25"} {
@@ -130,6 +149,10 @@ func TestPanelRuleOutboundRejectsPrivateTargetsAndSMTP(t *testing.T) {
 		}
 		if !errors.Is(err, errSafetyRuleRejected) {
 			t.Fatalf("unsafe target %s error = %v", target, err)
+		}
+		var safety *limiter.DestinationSafetyError
+		if !errors.As(err, &safety) || safety.Target != target || safety.Reason == "" {
+			t.Fatalf("unsafe target %s lost structured rejection details: %v", target, err)
 		}
 	}
 	if len(stub.tcpCalls) != 0 {
@@ -249,6 +272,11 @@ func TestSafeResolvedPluggableOutboundBlocksDNSRebindingToMetadataAndPrivateIP(t
 		}
 		if _, err := safe.TCP(addr); !errors.Is(err, errSafetyRuleRejected) {
 			t.Fatalf("resolved private IP %s was not rejected on TCP: %v", ip, err)
+		} else {
+			var safety *limiter.DestinationSafetyError
+			if !errors.As(err, &safety) || safety.Target != net.JoinHostPort(ip, "80") || safety.Reason != "private_or_special_ip" {
+				t.Fatalf("resolved private IP %s lost structured rejection details: %v", ip, err)
+			}
 		}
 		if err := safe.CheckUDP(addr); !errors.Is(err, errSafetyRuleRejected) {
 			t.Fatalf("resolved private IP %s was not rejected on UDP: %v", ip, err)

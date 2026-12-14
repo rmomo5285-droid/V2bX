@@ -14,6 +14,8 @@ import (
 )
 
 type Controller struct {
+	telemetry                 nodeTelemetry
+	telemetryPeriodic         *task.Task
 	monitorMu                 sync.Mutex
 	stateMu                   sync.RWMutex
 	closed                    bool
@@ -162,6 +164,9 @@ func (c *Controller) Close() error {
 	}
 	if c.onlineIpReportPeriodic != nil {
 		c.onlineIpReportPeriodic.Close()
+	}
+	if c.telemetryPeriodic != nil {
+		c.telemetryPeriodic.Close()
 	}
 	var err error
 	if c.nodeAdded || c.info != nil {
