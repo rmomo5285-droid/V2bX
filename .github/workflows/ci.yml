@@ -11,6 +11,11 @@ on:
         description: Immutable commit or release tag to validate
         type: string
         required: false
+      skip_stress:
+        description: Skip 2-vCPU localhost stress steps when separately validated
+        type: boolean
+        required: false
+        default: false
     outputs:
       source_sha:
         description: Commit that passed validation
@@ -63,6 +68,7 @@ jobs:
       - name: Run focused race suite
         run: go test -race ./api/panel ./common/counter ./common/task ./common/accesslog ./common/rate ./conf ./core ./limiter ./node ./core/hy2 ./core/sing ./core/xray/app/dispatcher github.com/apernet/hysteria/core/v2/server
       - name: Run bounded localhost proxy stress
+        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -74,6 +80,7 @@ jobs:
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-stress.json
         run: go test -count=1 -timeout 3m -run '^TestProxyStress$' -v ./limiter
       - name: Run 128-client persistent burst and paced churn
+        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -83,6 +90,7 @@ jobs:
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-stress-burst.json
         run: go test -count=1 -timeout 3m -run '^TestProxyStress$' -v ./limiter
       - name: Repeat paced Hysteria2 churn without restarting the node
+        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -93,6 +101,7 @@ jobs:
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-churn-repeat.json
         run: go test -count=1 -timeout 3m -run '^TestProxyStress/hysteria2/churn$' -v ./limiter
       - name: Observe natural memory recovery with nodes running
+        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
