@@ -82,6 +82,10 @@ func (p *Conf) WatchContext(ctx context.Context, filePath, xDnsPath, sDnsPath st
 					log.Printf("reload access log rejected: %s", err)
 					continue
 				}
+				if _, err := next.AccessLog.ForTelemetry(); err != nil {
+					log.Printf("reload telemetry rejected: %s", err)
+					continue
+				}
 				if ctx.Err() == nil {
 					reload(next)
 				}

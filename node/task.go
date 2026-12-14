@@ -31,6 +31,8 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	_ = c.userReportPeriodic.Start(false)
 	c.onlineIpReportPeriodic = &task.Task{Interval: 60 * time.Second, Execute: c.reportOnlineUsersTask}
 	_ = c.onlineIpReportPeriodic.Start(false)
+	c.telemetryPeriodic = &task.Task{Interval: 60 * time.Second, Execute: c.telemetryHeartbeat}
+	_ = c.telemetryPeriodic.Start(true)
 	c.syncRenewCertTask(node)
 	if c.renewCertPeriodic != nil {
 		log.WithField("tag", c.tag).Info("Start renew cert")

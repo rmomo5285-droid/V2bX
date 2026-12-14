@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/InazumaV/V2bX/internal/testaccesslog"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
+	"github.com/apernet/hysteria/extras/v2/outbounds"
 	"go.uber.org/zap"
 )
 
@@ -167,5 +170,89 @@ func TestNativeHy2OutboundDialErrorLoggedWithoutDuplicatingCopyErrors(t *testing
 	okEvent := testaccesslog.Next(t, events)
 	if okEvent.Action != "allow" || okEvent.UploadBytes != 128 || okEvent.DownloadBytes != 512 {
 		t.Fatalf("expected single allow event after established stream close, got %+v", okEvent)
+	}
+}
+
+func TestNativeHy2SafetyRejectionsIncludeResolvedIP(t *testing.T) {
+	events := testaccesslog.Start(t)
+	limiter.Init()
+	l := limiter.AddLimiter("hy-safety-detail", &conf.LimitConfig{}, []panel.UserInfo{{Id: 42, Uuid: "u"}}, nil)
+	l.NodeID = 9
+	defer limiter.DeleteLimiter("hy-safety-detail")
+	logger := &serverLogger{Tag: "hy-safety-detail", logger: zap.NewNop(), streamUsers: &hy2StreamUsers{}}
+	source := &net.UDPAddr{IP: net.ParseIP("198.51.100.2"), Port: 23456}
+	authID := newAuthID("u")
+	defer logger.Disconnect(source, authID, nil)
+	guard := &safeResolvedPluggableOutbound{}
+
+	for _, network := range []string{"tcp", "udp"} {
+		for i, tc := range []struct {
+			name string
+			host string
+			ip   string
+		}{
+			{name: "resolved_ipv4", host: "rebind.example", ip: "169.254.169.254"},
+			{name: "resolved_ipv6", host: "rebind.example", ip: "fc00::1"},
+			{name: "metadata_hostname", host: "metadata.google.internal"},
+		} {
+			t.Run(network+"/"+tc.name, func(t *testing.T) {
+				addr := &outbounds.AddrEx{Host: tc.host, Port: 443}
+				if tc.ip != "" {
+					addr.ResolveInfo = &outbounds.ResolveInfo{}
+					ip := net.ParseIP(tc.ip)
+					if ip.To4() != nil {
+						addr.ResolveInfo.IPv4 = ip
+					} else {
+						addr.ResolveInfo.IPv6 = ip
+					}
+				}
+				err := guard.checkResolved(network, addr)
+				if !errors.Is(err, errSafetyRuleRejected) {
+					t.Fatalf("expected safety rejection, got %v", err)
+				}
+				// Preserve the structured address through another outbound wrapper.
+				err = fmt.Errorf("wrapped outbound: %w", err)
+				target := net.JoinHostPort(tc.host, "443")
+				if network == "tcp" {
+					logger.TCPError(source, authID, target, err)
+				} else {
+					logger.UDPRequest(source, authID, uint32(i), target)
+					logger.UDPError(source, authID, uint32(i), err)
+				}
+				event := testaccesslog.Next(t, events)
+				if event.Action != "reject" || event.RejectReason != "safety:private_or_special_ip" ||
+					event.Host != tc.host || event.DestIP != tc.ip || event.UserID != 42 ||
+					event.NodeID != 9 || event.CoreType != "hy2" || event.Network != network {
+					t.Fatalf("rejected %s destination lost details: %+v", network, event)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeHy2OutboundDialErrorCategories(t *testing.T) {
+	events := testaccesslog.Start(t)
+	limiter.Init()
+	l := limiter.AddLimiter("hy-dial-detail", &conf.LimitConfig{}, []panel.UserInfo{{Id: 42, Uuid: "u"}}, nil)
+	l.NodeID = 9
+	defer limiter.DeleteLimiter("hy-dial-detail")
+	logger := &serverLogger{Tag: "hy-dial-detail", logger: zap.NewNop(), streamUsers: &hy2StreamUsers{}}
+	source := &net.UDPAddr{IP: net.ParseIP("198.51.100.2"), Port: 23456}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "dns_error", err: &net.DNSError{Name: "missing.example", Err: "no such host", IsNotFound: true}},
+		{name: "dial_timeout", err: &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}},
+		{name: "connection_refused", err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{name: "dial_error", err: errors.New("other dial failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger.TCPError(source, "u", "target.example:443", fmt.Errorf("%w: %w", errOutboundDialFailed, tc.err))
+			event := testaccesslog.Next(t, events)
+			if event.Action != "error" || event.RejectReason != tc.name || event.Host != "target.example" || event.UserID != 42 || event.CoreType != "hy2" {
+				t.Fatalf("dial error lost category: %+v", event)
+			}
+		})
 	}
 }

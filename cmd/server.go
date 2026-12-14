@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/InazumaV/V2bX/common/accesslog"
+	"github.com/InazumaV/V2bX/common/telemetry"
 	"github.com/InazumaV/V2bX/conf"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/InazumaV/V2bX/limiter"
@@ -74,6 +75,11 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		return
 	}
 	defer accesslog.Shutdown()
+	if err := telemetry.Configure(c.AccessLog, version); err != nil {
+		log.WithError(err).Error("Invalid node telemetry configuration")
+		return
+	}
+	defer telemetry.Shutdown()
 	log.Info("Start V2bX...")
 	vc, err := vCore.NewCore(c.CoresConfig)
 	if err != nil {
@@ -150,6 +156,9 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			c = next
 			if err := accesslog.Configure(c.AccessLog, statusPath); err != nil {
 				log.WithError(err).Error("Reload access log configuration failed")
+			}
+			if err := telemetry.Configure(c.AccessLog, version); err != nil {
+				log.WithError(err).Error("Reload node telemetry configuration failed")
 			}
 			log.Info("Nodes restarted")
 			runtime.GC()

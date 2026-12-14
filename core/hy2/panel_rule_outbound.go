@@ -16,6 +16,10 @@ var errPanelRuleRejected = errors.New("destination rejected by panel rule")
 var errSafetyRuleRejected = errors.New("destination rejected by node safety rule")
 var errOutboundDialFailed = errors.New("outbound dial failed")
 
+func safetyRuleRejection(reason, target string) error {
+	return fmt.Errorf("%w: %w", errSafetyRuleRejected, &limiter.DestinationSafetyError{Reason: reason, Target: target})
+}
+
 type panelRuleOutbound struct {
 	tag      string
 	outbound server.Outbound
@@ -75,7 +79,7 @@ func (o *panelRuleOutbound) check(network, reqAddr string) error {
 	}
 	destination := destinationHost(reqAddr)
 	if reason, reject := limiter.CheckSafetyDestination(network, reqAddr); reject {
-		return fmt.Errorf("%w: %s target %s", errSafetyRuleRejected, reason, destination)
+		return safetyRuleRejection(reason, reqAddr)
 	}
 	if l.CheckDomainRule(destination) {
 		return fmt.Errorf("%w: %s", errPanelRuleRejected, destination)
@@ -127,7 +131,7 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 	}
 	hostPort := net.JoinHostPort(reqAddr.Host, strconv.Itoa(int(reqAddr.Port)))
 	if reason, reject := limiter.CheckSafetyDestination(network, hostPort); reject {
-		return fmt.Errorf("%w: %s target %s", errSafetyRuleRejected, reason, reqAddr.Host)
+		return safetyRuleRejection(reason, hostPort)
 	}
 	if info := reqAddr.ResolveInfo; info != nil {
 		v4BadReason, v4Bad := limiter.CheckResolvedIP(info.IPv4)
@@ -136,13 +140,13 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 		hasSafeV6 := len(info.IPv6) > 0 && !v6Bad
 		if v4Bad {
 			if !hasSafeV6 {
-				return fmt.Errorf("%w: %s resolved target %s (%s)", errSafetyRuleRejected, v4BadReason, reqAddr.Host, info.IPv4.String())
+				return safetyRuleRejection(v4BadReason, net.JoinHostPort(info.IPv4.String(), strconv.Itoa(int(reqAddr.Port))))
 			}
 			info.IPv4 = nil
 		}
 		if v6Bad {
 			if !hasSafeV4 {
-				return fmt.Errorf("%w: %s resolved target %s (%s)", errSafetyRuleRejected, v6BadReason, reqAddr.Host, info.IPv6.String())
+				return safetyRuleRejection(v6BadReason, net.JoinHostPort(info.IPv6.String(), strconv.Itoa(int(reqAddr.Port))))
 			}
 			info.IPv6 = nil
 		}

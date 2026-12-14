@@ -218,6 +218,14 @@ func Configure(cfg Config, statusPath string) error {
 }
 
 func Enabled() bool { return active.Load() != nil }
+
+// Snapshot does not scan connections or touch any data-plane counters.
+func Snapshot() Stats {
+	if r := active.Load(); r != nil {
+		return r.Snapshot()
+	}
+	return Stats{UpdatedAt: time.Now().UTC()}
+}
 func Record(event Event) {
 	if r := active.Load(); r != nil {
 		r.Try(event)

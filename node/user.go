@@ -33,12 +33,14 @@ func (c *Controller) reportUserTrafficTask() error {
 		for _, traffic := range c.pendingTraffic {
 			batch = append(batch, traffic)
 		}
-		if err := c.apiClient.ReportUserTraffic(batch); err != nil {
+		err := c.apiClient.ReportUserTraffic(batch)
+		if err != nil {
 			log.WithError(err).WithField("tag", c.tag).Info("Report user traffic failed")
 		} else {
 			c.pendingTraffic = nil
 			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(batch))
 		}
+		c.recordXboardResult(err, "", 0)
 	}
 	return nil
 }
@@ -83,6 +85,7 @@ func (c *Controller) mergePendingTraffic(userTraffic []panel.UserTraffic) {
 		pending.Download += traffic.Download
 		c.pendingTraffic[traffic.UID] = pending
 	}
+	c.recordCollectedTraffic(userTraffic)
 }
 
 // retireNode stops data-plane traffic before collecting counters when supported.
@@ -112,7 +115,10 @@ func (c *Controller) flushTrafficBeforeShutdown() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := c.apiClient.ReportUserTrafficWithContext(ctx, batch); err != nil {
+	reportResult := c.apiClient.ReportUserTrafficWithContext(ctx, batch)
+	if reportResult != nil {
+		c.recordXboardResult(reportResult, "", 0)
+		err := reportResult
 		reportErr := fmt.Errorf("final traffic report for %s has no acknowledgement: %w", c.tag, err)
 		if c.trafficStateDir == "" {
 			return reportErr
@@ -125,17 +131,20 @@ func (c *Controller) flushTrafficBeforeShutdown() error {
 		return reportErr
 	}
 	c.pendingTraffic = nil
+	c.recordXboardResult(nil, "", 0)
 	log.WithField("tag", c.tag).Infof("Flushed %d users traffic before close", len(batch))
 	return nil
 }
 
 type savedTrafficRecord struct {
-	NodeTag   string              `json:"NodeTag"`
-	APIHost   string              `json:"APIHost,omitempty"`
-	NodeID    int                 `json:"NodeID,omitempty"`
-	NodeType  string              `json:"NodeType,omitempty"`
-	CreatedAt time.Time           `json:"CreatedAt"`
-	Traffic   []panel.UserTraffic `json:"Traffic"`
+	TelemetryInstance string              `json:"TelemetryInstance,omitempty"`
+	TelemetrySequence uint64              `json:"TelemetrySequence,omitempty"`
+	NodeTag           string              `json:"NodeTag"`
+	APIHost           string              `json:"APIHost,omitempty"`
+	NodeID            int                 `json:"NodeID,omitempty"`
+	NodeType          string              `json:"NodeType,omitempty"`
+	CreatedAt         time.Time           `json:"CreatedAt"`
+	Traffic           []panel.UserTraffic `json:"Traffic"`
 }
 
 func (c *Controller) replaySavedTrafficOnStart() {
@@ -176,8 +185,10 @@ func (c *Controller) replayUnacknowledgedTraffic() {
 		if os.IsNotExist(err) {
 			c.savedTrafficChecked = true
 			c.hasSavedTraffic = false
+			c.setTelemetrySavedFiles(0, 0)
 			return
 		}
+		c.setTelemetrySavedFiles(c.telemetrySavedFilesCount(), 1)
 		log.WithError(err).WithField("tag", c.tag).Warn("Read unacknowledged traffic dir failed")
 		return
 	}
@@ -193,13 +204,14 @@ func (c *Controller) replayUnacknowledgedTraffic() {
 	}
 	sort.Strings(names)
 
-	remainingForNode := false
+	var remainingCount uint32
+	stoppedEarly := false
 	for _, name := range names {
 		path := filepath.Join(c.trafficStateDir, name)
 		raw, readErr := os.ReadFile(path)
 		if readErr != nil {
 			if !os.IsNotExist(readErr) {
-				remainingForNode = true
+				remainingCount++
 			}
 			continue
 		}
@@ -217,18 +229,28 @@ func (c *Controller) replayUnacknowledgedTraffic() {
 			_ = os.Remove(path)
 			continue
 		}
-		if err := c.apiClient.ReportUserTraffic(rec.Traffic); err != nil {
-			remainingForNode = true
+		if stoppedEarly {
+			remainingCount++
+			continue
+		}
+		replayResult := c.apiClient.ReportUserTraffic(rec.Traffic)
+		if rec.TelemetryInstance != "" {
+			c.recordXboardResult(replayResult, rec.TelemetryInstance, rec.TelemetrySequence)
+		}
+		if err := replayResult; err != nil {
+			remainingCount++
+			stoppedEarly = true
 			log.WithError(err).WithFields(log.Fields{
 				"tag":  c.tag,
 				"path": path,
 			}).Info("Replay unacknowledged traffic failed; will retry")
-			break
+			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			log.WithError(err).WithField("path", path).Warn("Remove replayed traffic file failed")
-			remainingForNode = true
-			break
+			remainingCount++
+			stoppedEarly = true
+			continue
 		}
 		log.WithFields(log.Fields{
 			"tag":   c.tag,
@@ -237,7 +259,8 @@ func (c *Controller) replayUnacknowledgedTraffic() {
 		}).Info("Replayed unacknowledged traffic batch")
 	}
 	c.savedTrafficChecked = true
-	c.hasSavedTraffic = remainingForNode
+	c.hasSavedTraffic = remainingCount > 0
+	c.setTelemetrySavedFiles(remainingCount, 0)
 }
 
 // Online heartbeats are independent of the accounting push interval.
@@ -256,6 +279,10 @@ func (c *Controller) saveUnacknowledgedTraffic(batch []panel.UserTraffic) (strin
 		CreatedAt: time.Now().UTC(),
 		Traffic:   batch,
 	}
+	c.telemetry.mu.Lock()
+	data.TelemetryInstance = c.telemetry.instance
+	data.TelemetrySequence = c.telemetry.sequence
+	c.telemetry.mu.Unlock()
 	if c.apiClient != nil {
 		data.APIHost = c.apiClient.APIHost
 		data.NodeID = c.apiClient.NodeId
@@ -274,6 +301,9 @@ func (c *Controller) saveUnacknowledgedTraffic(batch []panel.UserTraffic) (strin
 	}
 	c.savedTrafficChecked = true
 	c.hasSavedTraffic = true
+	c.telemetry.mu.Lock()
+	c.telemetry.savedFiles++
+	c.telemetry.mu.Unlock()
 	return path, nil
 }
 

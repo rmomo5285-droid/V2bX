@@ -28,6 +28,41 @@ type Config struct {
 	BatchMaxBytes  int
 	FlushInterval  string
 	RequestTimeout string
+	// Telemetry is opt-in and uses a separate table/endpoint from connection logs.
+	TelemetryEnabled  bool
+	TelemetryTable    string
+	TelemetryEndpoint string
+}
+
+// ForTelemetry preserves the existing transport and credentials, but never
+// inserts accounting/heartbeat rows into the connection log table.
+func (c Config) ForTelemetry() (Config, error) {
+	next := c
+	next.Enabled = c.TelemetryEnabled
+	next.TelemetryEnabled = false
+	if !next.Enabled {
+		return next, nil
+	}
+	if c.Backend == "clickhouse_http" {
+		next.Table = c.TelemetryTable
+		if next.Table == "" {
+			next.Table = "node_telemetry"
+		}
+		if next.Table == c.Table || next.Table == "access_log" {
+			return Config{}, fmt.Errorf("telemetry requires a separate table")
+		}
+	} else {
+		if c.TelemetryEndpoint == "" || c.TelemetryEndpoint == c.Endpoint {
+			return Config{}, fmt.Errorf("ingest telemetry requires a separate TelemetryEndpoint")
+		}
+		next.Endpoint = c.TelemetryEndpoint
+	}
+	// The telemetry worker has its own small, bounded queue and one connection.
+	next.QueueCapacity = 2048
+	next.QueueMaxBytes = 2 << 20
+	next.BatchSize = 128
+	next.BatchMaxBytes = 128 << 10
+	return next.Prepare()
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

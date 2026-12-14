@@ -82,7 +82,7 @@ func (h *policyRequestHook) authenticatedUDPPolicy(authID, reqAddr string, paylo
 	}
 	var reason string
 	if safety, reject := limiter.CheckSafetyDestination("udp", reqAddr); reject {
-		reason, err = "safety:"+safety, fmt.Errorf("%w: %s", errSafetyRuleRejected, safety)
+		reason, err = "safety:"+safety, safetyRuleRejection(safety, reqAddr)
 	} else {
 		reason, err = h.enforcePanelRules(limit, user, "udp", reqAddr, payload)
 	}
