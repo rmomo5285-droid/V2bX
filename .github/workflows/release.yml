@@ -7,6 +7,11 @@ on:
         description: Existing release tag to build and upload
         required: false
         type: string
+      skip_stress:
+        description: Skip 2-vCPU stress steps when Go validation already passed
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -27,6 +32,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+      skip_stress: ${{ inputs.skip_stress == true }}
 
   build:
     needs: validation
