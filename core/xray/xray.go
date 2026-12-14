@@ -155,7 +155,10 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 	for _, config := range coreCustomOutboundConfig {
 		oc, err := config.Build()
 		if err != nil {
-			log.WithField("err", err).Panic("Failed to understand Outbound config, Please check: https://xtls.github.io/config/outbound.html for help")
+			log.WithError(err).WithFields(log.Fields{
+				"path": c.OutboundConfigPath,
+				"tag":  config.Tag,
+			}).Panic("Failed to build custom Xray outbound")
 		}
 		outBoundConfig = append(outBoundConfig, oc)
 	}

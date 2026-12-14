@@ -32,10 +32,14 @@ type nodeAuthenticator struct {
 	tag    string
 	users  *V2bX
 	logger *zap.Logger
+	events *serverLogger
 }
 
 func (a *nodeAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) (ok bool, id string) {
-	if !a.users.authenticate(a.tag, auth) {
+	a.users.mutex.RLock()
+	defer a.users.mutex.RUnlock()
+	expectedUID, active := a.users.usersMap[a.tag][auth]
+	if !active {
 		return false, ""
 	}
 	limit, err := limiter.GetLimiter(a.tag)
@@ -44,12 +48,24 @@ func (a *nodeAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) 
 		return false, ""
 	}
 	taguuid := format.UserTag(a.tag, auth)
+	identity, active := limit.UserLimitInfo.Load(taguuid)
+	if !active || identity.(*limiter.UserLimitInfo).UID != expectedUID {
+		return false, ""
+	}
+	if _, reject := limit.CheckLimit(taguuid, extractIPFromAddr(addr), false, false); reject {
+		return false, ""
+	}
+	lease, reject := limit.AdmitDevice(taguuid, extractIPFromAddr(addr))
+	if reject {
+		return false, ""
+	}
 	decision := limit.CheckClientConnection(taguuid)
 	if decision.Reject {
+		lease.Close()
 		if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "abuse:"+decision.Reason); shouldLog {
 			a.logger.Warn("abuse guard rejected client connection",
 				zap.String("tag", a.tag),
-				zap.String("uuid", auth),
+				hy2UserLogField(a.tag, auth),
 				zap.String("addr", addr.String()),
 				zap.String("reason", decision.Reason),
 				zap.Int("count", decision.Count),
@@ -58,7 +74,23 @@ func (a *nodeAuthenticator) Authenticate(addr net.Addr, auth string, tx uint64) 
 		}
 		return false, ""
 	}
-	return true, newAuthID(auth)
+	id = newAuthID(auth)
+	if a.events != nil {
+		current, active := limit.UserLimitInfo.Load(taguuid)
+		if !active || current != identity {
+			lease.Close()
+			return false, ""
+		}
+		a.events.devicesMu.Lock()
+		if a.events.devices == nil {
+			a.events.devices = make(map[string]hyDevice)
+		}
+		a.events.devices[id] = hyDevice{ip: extractIPFromAddr(addr), lease: lease, identity: identity.(*limiter.UserLimitInfo)}
+		a.events.devicesMu.Unlock()
+	} else {
+		lease.Close()
+	}
+	return true, id
 }
 
 func (h *Hysteria2) AddUsers(p *vCore.AddUsersParams) (added int, err error) {

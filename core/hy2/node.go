@@ -71,6 +71,7 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 		tag:    tag,
 		users:  h.Auth,
 		logger: h.Logger,
+		events: evLogger,
 	}
 	s, err := server.NewServer(hyconfig)
 	if err != nil {

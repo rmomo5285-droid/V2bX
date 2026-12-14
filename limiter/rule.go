@@ -38,6 +38,12 @@ func (l *Limiter) HasDomainRules() bool {
 	return len(l.DomainRules) > 0
 }
 
+func (l *Limiter) HasProtocolRules() bool {
+	l.ruleMu.RLock()
+	defer l.ruleMu.RUnlock()
+	return len(l.ProtocolRules) > 0
+}
+
 func (l *Limiter) HasProtocolRule(protocol string) bool {
 	return l.CheckProtocolRule(protocol)
 }

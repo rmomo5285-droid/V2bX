@@ -1,7 +1,10 @@
 package limiter
 
 import (
+	"container/list"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,11 +15,11 @@ import (
 
 const (
 	defaultAbuseWindow             = 10 * time.Second
-	defaultAbuseBlock              = 10 * time.Minute
+	defaultAbuseBlock              = 60 * time.Second
 	defaultMaxClientConnections    = 20
 	defaultMaxOutboundConnections  = 300
-	defaultMaxDistinctDestinations = 128
-	defaultMaxDistinctIPTargets    = 32
+	defaultMaxDistinctDestinations = 256
+	defaultMaxDistinctIPTargets    = 128
 	defaultMaxDistinctPorts        = 16
 	defaultMaxTrackedUsers         = 10000
 )
@@ -28,73 +31,125 @@ type AbuseDecision struct {
 	Count        int
 }
 
+type abuseTargetLimits struct {
+	destinations int
+	ipTargets    int
+	ports        int
+}
+
 type abuseGuardSettings struct {
-	window                  time.Duration
-	block                   time.Duration
-	maxClientConnections    int
-	maxOutboundConnections  int
-	maxDistinctDestinations int
-	maxDistinctIPTargets    int
-	maxDistinctPorts        int
-	maxTrackedUsers         int64
+	window                 time.Duration
+	block                  time.Duration
+	maxClientConnections   int
+	maxOutboundConnections int
+	tcp                    abuseTargetLimits
+	udp                    abuseTargetLimits
+	maxTrackedUsers        int
 }
 
 type abuseUserState struct {
-	mu sync.Mutex
-
-	windowStart         time.Time
-	lastSeen            time.Time
-	blockedUntil        time.Time
-	blockReason         string
-	clientConnections   int
-	outboundConnections int
-	destinations        map[string]struct{}
-	ipTargets           map[string]struct{}
-	ports               map[string]struct{}
+	mu       sync.Mutex
+	lastSeen time.Time
+	client   abuseWindow
+	tcp      abuseWindow
+	udp      abuseWindow
 }
 
 type abuseGuard struct {
-	settings abuseGuardSettings
-	users    sync.Map
-	count    atomic.Int64
-	nextGC   atomic.Int64
-	addMu    sync.Mutex
+	settings     abuseGuardSettings
+	mu           sync.RWMutex
+	users        map[string]*abuseUserState
+	nextGC       atomic.Int64
+	nextEviction time.Time
 }
 
-// UDPFlowGuard bounds target fan-out inside one UDP association. Native
-// Hysteria2's upstream hook exposes the UUID only when the association is
-// created, while later datagrams may change destination. Per-user checks cover
-// association creation; this guard closes the same-session bypass.
+// UDPFlowGuard bounds target fan-out over the current window of a UDP association.
 type UDPFlowGuard struct {
-	mu           sync.Mutex
-	settings     abuseGuardSettings
+	mu       sync.Mutex
+	settings abuseGuardSettings
+	lastSeen time.Time
+	window   abuseWindow
+}
+
+type abuseWindow struct {
 	blocked      AbuseDecision
-	destinations map[string]struct{}
-	ipTargets    map[string]struct{}
-	ports        map[string]struct{}
+	connections  []time.Time
+	destinations recentTargets
+	ipTargets    recentTargets
+	ports        recentTargets
+}
+
+type recentTarget struct {
+	key  string
+	seen time.Time
+}
+
+// Keep targets in last-seen order so active targets are refreshed and expired
+// targets leave the window without visiting every entry on each UDP packet.
+type recentTargets struct {
+	entries map[string]*list.Element
+	order   list.List
+}
+
+func (s *recentTargets) expire(cutoff time.Time) {
+	for oldest := s.order.Front(); oldest != nil; oldest = s.order.Front() {
+		target := oldest.Value.(*recentTarget)
+		if target.seen.After(cutoff) {
+			return
+		}
+		delete(s.entries, target.key)
+		s.order.Remove(oldest)
+	}
+}
+
+func (s *recentTargets) touch(key string, now, cutoff time.Time) int {
+	s.expire(cutoff)
+	if entry, ok := s.entries[key]; ok {
+		entry.Value.(*recentTarget).seen = now
+		if entry != s.order.Back() {
+			s.order.MoveToBack(entry)
+		}
+	} else {
+		if s.entries == nil {
+			s.entries = make(map[string]*list.Element)
+		}
+		s.entries[key] = s.order.PushBack(&recentTarget{key: key, seen: now})
+	}
+	return len(s.entries)
 }
 
 func newAbuseGuard(config *conf.AbuseGuardConfig) *abuseGuard {
 	if config == nil || !config.Enable {
 		return nil
 	}
-	settings := abuseGuardSettings{
-		window:                  durationOrDefault(config.WindowSeconds, defaultAbuseWindow),
-		block:                   durationOrDefault(config.BlockSeconds, defaultAbuseBlock),
-		maxClientConnections:    intOrDefault(config.MaxClientConnections, defaultMaxClientConnections),
-		maxOutboundConnections:  intOrDefault(config.MaxOutboundConnections, defaultMaxOutboundConnections),
-		maxDistinctDestinations: intOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations),
-		maxDistinctIPTargets:    intOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets),
-		maxDistinctPorts:        intOrDefault(config.MaxDistinctPorts, defaultMaxDistinctPorts),
-		maxTrackedUsers:         int64(intOrDefault(config.MaxTrackedUsers, defaultMaxTrackedUsers)),
+	return &abuseGuard{
+		settings: abuseGuardSettings{
+			window:                 durationOrDefault(config.WindowSeconds, defaultAbuseWindow),
+			block:                  durationOrDefault(config.BlockSeconds, defaultAbuseBlock),
+			maxClientConnections:   thresholdOrDefault(config.MaxClientConnections, defaultMaxClientConnections),
+			maxOutboundConnections: thresholdOrDefault(config.MaxOutboundConnections, defaultMaxOutboundConnections),
+			tcp: abuseTargetLimits{
+				destinations: thresholdOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations),
+				ipTargets:    thresholdOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets),
+				ports:        thresholdOrDefault(config.MaxDistinctPorts, defaultMaxDistinctPorts),
+			},
+			udp: abuseTargetLimits{
+				destinations: thresholdOrDefault(config.MaxUDPDistinctDestinations,
+					thresholdOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations)),
+				ipTargets: thresholdOrDefault(config.MaxUDPDistinctIPTargets,
+					thresholdOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets)),
+				ports: thresholdOrDefault(config.MaxUDPDistinctPorts, 0),
+			},
+			maxTrackedUsers: intOrDefault(config.MaxTrackedUsers, defaultMaxTrackedUsers),
+		},
+		users: make(map[string]*abuseUserState),
 	}
-	guard := &abuseGuard{settings: settings}
-	guard.nextGC.Store(time.Now().Add(settings.window).UnixNano())
-	return guard
 }
 
 func durationOrDefault(seconds int, fallback time.Duration) time.Duration {
-	if seconds <= 0 {
+	// Cleanup and audit retention multiply the configured window.
+	const maxSeconds = int64(1<<63-1) / int64(4*time.Second)
+	if seconds <= 0 || int64(seconds) > maxSeconds {
 		return fallback
 	}
 	return time.Duration(seconds) * time.Second
@@ -107,19 +162,26 @@ func intOrDefault(value, fallback int) int {
 	return value
 }
 
+func thresholdOrDefault(value, fallback int) int {
+	if value == 0 {
+		return fallback
+	}
+	return max(value, -1)
+}
+
 func (g *abuseGuard) checkClientConnection(user string, now time.Time) AbuseDecision {
-	state, ok := g.stateFor(user, now)
-	if !ok {
+	state := g.lockState(user, now)
+	if state == nil {
 		return AbuseDecision{Reject: true, Reason: "tracker_capacity"}
 	}
-	state.mu.Lock()
 	defer state.mu.Unlock()
-	if decision := g.prepareState(state, now); decision.Reject {
+
+	now = state.touch(now)
+	if decision := state.client.prepare(now); decision.Reject {
 		return decision
 	}
-	state.clientConnections++
-	if state.clientConnections > g.settings.maxClientConnections {
-		return g.block(state, now, "client_connection_rate", state.clientConnections)
+	if count, exceeded := state.client.countConnection(now, g.settings.window, g.settings.maxClientConnections); exceeded {
+		return state.client.block(now, g.settings.block, "client_connection_rate", count)
 	}
 	return AbuseDecision{}
 }
@@ -128,46 +190,28 @@ func (l *Limiter) NewUDPFlowGuard() *UDPFlowGuard {
 	if l == nil || l.abuse == nil {
 		return nil
 	}
-	return &UDPFlowGuard{
-		settings:     l.abuse.settings,
-		destinations: make(map[string]struct{}),
-		ipTargets:    make(map[string]struct{}),
-		ports:        make(map[string]struct{}),
-	}
+	return &UDPFlowGuard{settings: l.abuse.settings}
 }
 
 func (g *UDPFlowGuard) Check(destination string) AbuseDecision {
+	return g.check(destination, time.Now())
+}
+
+func (g *UDPFlowGuard) check(destination string, now time.Time) AbuseDecision {
 	if g == nil {
 		return AbuseDecision{}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.blocked.Reject {
-		return g.blocked
+
+	if now.Before(g.lastSeen) {
+		now = g.lastSeen
 	}
-	host, port := splitDestination(destination)
-	if host != "" {
-		g.destinations[host] = struct{}{}
-		if len(g.destinations) > g.settings.maxDistinctDestinations {
-			g.blocked = AbuseDecision{Reject: true, Reason: "udp_flow_destination_scan", Count: len(g.destinations)}
-			return g.blocked
-		}
-		if net.ParseIP(host) != nil {
-			g.ipTargets[host] = struct{}{}
-			if len(g.ipTargets) > g.settings.maxDistinctIPTargets {
-				g.blocked = AbuseDecision{Reject: true, Reason: "udp_flow_ip_scan", Count: len(g.ipTargets)}
-				return g.blocked
-			}
-		}
+	g.lastSeen = now
+	if decision := g.window.prepare(now); decision.Reject {
+		return decision
 	}
-	if port != "" {
-		g.ports[port] = struct{}{}
-		if len(g.ports) > g.settings.maxDistinctPorts {
-			g.blocked = AbuseDecision{Reject: true, Reason: "udp_flow_port_scan", Count: len(g.ports)}
-			return g.blocked
-		}
-	}
-	return AbuseDecision{}
+	return g.window.checkTarget(destination, now, g.settings, g.settings.udp, "udp_flow_")
 }
 
 func (g *UDPFlowGuard) DistinctTargets() uint16 {
@@ -176,153 +220,245 @@ func (g *UDPFlowGuard) DistinctTargets() uint16 {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	n := len(g.destinations)
-	if n > 65535 {
-		return 65535
-	}
-	return uint16(n)
+	g.window.destinations.expire(time.Now().Add(-g.settings.window))
+	return uint16(min(len(g.window.destinations.entries), 65535))
 }
 
-func (g *abuseGuard) checkOutbound(user, destination string, now time.Time) AbuseDecision {
-	state, ok := g.stateFor(user, now)
-	if !ok {
+func (g *abuseGuard) checkOutbound(user, destination string, now time.Time, network ...string) AbuseDecision {
+	udp := len(network) > 0 && strings.EqualFold(network[0], "udp")
+	return g.checkOutboundActivity(user, destination, now, udp, true)
+}
+
+func (g *abuseGuard) checkOutboundActivity(user, destination string, now time.Time, udp, newConnection bool) AbuseDecision {
+	state := g.lockState(user, now)
+	if state == nil {
 		return AbuseDecision{Reject: true, Reason: "tracker_capacity"}
 	}
-	state.mu.Lock()
 	defer state.mu.Unlock()
-	if decision := g.prepareState(state, now); decision.Reject {
+
+	now = state.touch(now)
+	if decision := state.client.activeBlock(now); decision.Reject {
 		return decision
 	}
-
-	state.outboundConnections++
-	if state.outboundConnections > g.settings.maxOutboundConnections {
-		return g.block(state, now, "outbound_connection_rate", state.outboundConnections)
+	window, limits := &state.tcp, g.settings.tcp
+	if udp {
+		window, limits = &state.udp, g.settings.udp
 	}
-
-	host, port := splitDestination(destination)
-	if host != "" {
-		state.destinations[host] = struct{}{}
-		if len(state.destinations) > g.settings.maxDistinctDestinations {
-			return g.block(state, now, "distinct_destination_scan", len(state.destinations))
-		}
-		if net.ParseIP(host) != nil {
-			state.ipTargets[host] = struct{}{}
-			if len(state.ipTargets) > g.settings.maxDistinctIPTargets {
-				return g.block(state, now, "distinct_ip_scan", len(state.ipTargets))
-			}
+	if decision := window.prepare(now); decision.Reject {
+		return decision
+	}
+	if newConnection {
+		if count, exceeded := window.countConnection(now, g.settings.window, g.settings.maxOutboundConnections); exceeded {
+			return window.block(now, g.settings.block, "outbound_connection_rate", count)
 		}
 	}
-	if port != "" {
-		state.ports[port] = struct{}{}
-		if len(state.ports) > g.settings.maxDistinctPorts {
-			return g.block(state, now, "distinct_port_scan", len(state.ports))
+	return window.checkTarget(destination, now, g.settings, limits, "")
+}
+
+func (w *abuseWindow) activeBlock(now time.Time) AbuseDecision {
+	if now.Before(w.blocked.BlockedUntil) {
+		return w.blocked
+	}
+	return AbuseDecision{}
+}
+
+func (w *abuseWindow) prepare(now time.Time) AbuseDecision {
+	if decision := w.activeBlock(now); decision.Reject {
+		return decision
+	}
+	if w.blocked.Reject {
+		*w = abuseWindow{}
+	}
+	return AbuseDecision{}
+}
+
+func (w *abuseWindow) block(now time.Time, duration time.Duration, reason string, count int) AbuseDecision {
+	w.blocked = AbuseDecision{Reject: true, Reason: reason, BlockedUntil: now.Add(duration), Count: count}
+	return w.blocked
+}
+
+func (w *abuseWindow) countConnection(now time.Time, window time.Duration, limit int) (count int, exceeded bool) {
+	if limit <= 0 {
+		return 0, false
+	}
+	cutoff := now.Add(-window)
+	expired := 0
+	for expired < len(w.connections) && !w.connections[expired].After(cutoff) {
+		expired++
+	}
+	w.connections = append(w.connections[expired:], now)
+	return len(w.connections), len(w.connections) > limit
+}
+
+func (w *abuseWindow) checkTarget(destination string, now time.Time, settings abuseGuardSettings, limits abuseTargetLimits, prefix string) AbuseDecision {
+	if limits.destinations <= 0 && limits.ipTargets <= 0 && limits.ports <= 0 {
+		return AbuseDecision{}
+	}
+	host, port, isIP := parseAbuseTarget(destination, limits.ports > 0)
+	cutoff := now.Add(-settings.window)
+	destinationReason, ipReason, portReason := "distinct_destination_scan", "distinct_ip_scan", "distinct_port_scan"
+	if prefix == "udp_flow_" {
+		destinationReason, ipReason, portReason = "udp_flow_destination_scan", "udp_flow_ip_scan", "udp_flow_port_scan"
+	}
+	if host != "" && limits.destinations > 0 {
+		if count := w.destinations.touch(host, now, cutoff); count > limits.destinations {
+			return w.block(now, settings.block, destinationReason, count)
+		}
+	}
+	if isIP && limits.ipTargets > 0 {
+		if count := w.ipTargets.touch(host, now, cutoff); count > limits.ipTargets {
+			return w.block(now, settings.block, ipReason, count)
+		}
+	}
+	if port != "" && limits.ports > 0 {
+		if count := w.ports.touch(port, now, cutoff); count > limits.ports {
+			return w.block(now, settings.block, portReason, count)
 		}
 	}
 	return AbuseDecision{}
+}
+
+func (state *abuseUserState) touch(now time.Time) time.Time {
+	if now.Before(state.lastSeen) {
+		return state.lastSeen
+	}
+	state.lastSeen = now
+	return now
 }
 
 func (g *abuseGuard) isBlocked(user string, now time.Time) AbuseDecision {
-	value, ok := g.users.Load(user)
-	if !ok {
+	state := g.lockExistingState(user)
+	if state == nil {
 		return AbuseDecision{}
 	}
-	state := value.(*abuseUserState)
-	state.mu.Lock()
 	defer state.mu.Unlock()
-	state.lastSeen = now
-	if now.Before(state.blockedUntil) {
-		return AbuseDecision{Reject: true, Reason: state.blockReason, BlockedUntil: state.blockedUntil}
-	}
-	return AbuseDecision{}
+	return state.client.activeBlock(now)
 }
 
-func (g *abuseGuard) stateFor(user string, now time.Time) (*abuseUserState, bool) {
-	g.cleanup(now)
-	if value, ok := g.users.Load(user); ok {
-		return value.(*abuseUserState), true
+// Acquire the state lock while its map entry is protected. Cleanup and removal
+// use the same lock order, so no caller can update a detached entry.
+func (g *abuseGuard) lockExistingState(user string) *abuseUserState {
+	g.mu.RLock()
+	state := g.users[user]
+	if state != nil {
+		state.mu.Lock()
 	}
-
-	g.addMu.Lock()
-	defer g.addMu.Unlock()
-	if value, ok := g.users.Load(user); ok {
-		return value.(*abuseUserState), true
-	}
-	if g.count.Load() >= g.settings.maxTrackedUsers {
-		return nil, false
-	}
-	state := &abuseUserState{}
-	state.reset(now)
-	g.users.Store(user, state)
-	g.count.Add(1)
-	return state, true
+	g.mu.RUnlock()
+	return state
 }
 
-func (g *abuseGuard) prepareState(state *abuseUserState, now time.Time) AbuseDecision {
-	state.lastSeen = now
-	if now.Before(state.blockedUntil) {
-		return AbuseDecision{Reject: true, Reason: state.blockReason, BlockedUntil: state.blockedUntil}
+func (g *abuseGuard) lockState(user string, now time.Time) *abuseUserState {
+	if now.UnixNano() >= g.nextGC.Load() {
+		g.cleanup(now)
 	}
-	if !state.blockedUntil.IsZero() || now.Sub(state.windowStart) >= g.settings.window {
-		state.reset(now)
+	if state := g.lockExistingState(user); state != nil {
+		return state
 	}
-	return AbuseDecision{}
-}
 
-func (g *abuseGuard) block(state *abuseUserState, now time.Time, reason string, count int) AbuseDecision {
-	state.blockReason = reason
-	state.blockedUntil = now.Add(g.settings.block)
-	return AbuseDecision{Reject: true, Reason: reason, BlockedUntil: state.blockedUntil, Count: count}
-}
-
-func (s *abuseUserState) reset(now time.Time) {
-	s.windowStart = now
-	s.lastSeen = now
-	s.blockedUntil = time.Time{}
-	s.blockReason = ""
-	s.clientConnections = 0
-	s.outboundConnections = 0
-	s.destinations = make(map[string]struct{})
-	s.ipTargets = make(map[string]struct{})
-	s.ports = make(map[string]struct{})
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if state := g.users[user]; state != nil {
+		state.mu.Lock()
+		return state
+	}
+	if len(g.users) >= g.settings.maxTrackedUsers {
+		if !now.Before(g.nextEviction) {
+			g.cleanupLocked(now)
+		}
+		if len(g.users) >= g.settings.maxTrackedUsers {
+			return nil
+		}
+	}
+	state := &abuseUserState{lastSeen: now}
+	state.mu.Lock()
+	g.users[user] = state
+	expires := now.Add(g.settings.window)
+	if g.nextEviction.IsZero() || expires.Before(g.nextEviction) {
+		g.nextEviction = expires
+	}
+	return state
 }
 
 func (g *abuseGuard) removeUser(user string) {
-	if _, loaded := g.users.LoadAndDelete(user); loaded {
-		g.count.Add(-1)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if state := g.users[user]; state != nil {
+		state.mu.Lock()
+		delete(g.users, user)
+		state.mu.Unlock()
 	}
 }
 
 func (g *abuseGuard) cleanup(now time.Time) {
-	next := g.nextGC.Load()
-	if now.UnixNano() < next || !g.nextGC.CompareAndSwap(next, now.Add(g.settings.window).UnixNano()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now.UnixNano() < g.nextGC.Load() {
 		return
 	}
-	staleAfter := g.settings.block * 2
-	if g.settings.window*2 > staleAfter {
-		staleAfter = g.settings.window * 2
-	}
-	g.users.Range(func(key, value interface{}) bool {
-		state := value.(*abuseUserState)
+	g.cleanupLocked(now)
+}
+
+func (g *abuseGuard) cleanupLocked(now time.Time) {
+	g.nextGC.Store(now.Add(g.settings.window).UnixNano())
+	g.nextEviction = time.Time{}
+
+	// One idle window expires the counters. Any active cooldown retains
+	// the state through its deadline.
+	for user, state := range g.users {
 		state.mu.Lock()
-		stale := now.Sub(state.lastSeen) > staleAfter && now.After(state.blockedUntil)
-		state.mu.Unlock()
-		if stale && g.users.CompareAndDelete(key, state) {
-			g.count.Add(-1)
+		expires := state.lastSeen.Add(g.settings.window)
+		for _, deadline := range [...]time.Time{
+			state.client.blocked.BlockedUntil,
+			state.tcp.blocked.BlockedUntil,
+			state.udp.blocked.BlockedUntil,
+		} {
+			if deadline.After(expires) {
+				expires = deadline
+			}
 		}
-		return true
-	})
+		if !now.Before(expires) {
+			delete(g.users, user)
+		} else if g.nextEviction.IsZero() || expires.Before(g.nextEviction) {
+			g.nextEviction = expires
+		}
+		state.mu.Unlock()
+	}
 }
 
 func splitDestination(destination string) (host, port string) {
+	host, port, _ = parseAbuseTarget(destination, true)
+	return host, port
+}
+
+func parseAbuseTarget(destination string, needPort bool) (host, port string, isIP bool) {
 	destination = strings.TrimSpace(destination)
 	if destination == "" {
-		return "", ""
+		return "", "", false
 	}
 	host, port, err := net.SplitHostPort(destination)
 	if err != nil {
 		host = destination
 		port = ""
 	}
-	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
-	return host, strings.TrimSpace(port)
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		// Pure IPv4 literals parsed by netip.ParseAddr are already canonical;
+		// avoid a per-packet String() heap allocation on UDP hot paths.
+		if !addr.Is4() {
+			host = addr.WithZone("").Unmap().String()
+		}
+		isIP = true
+	} else {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
+	}
+	if !needPort {
+		return host, "", isIP
+	}
+	number, err := strconv.ParseUint(strings.TrimSpace(port), 10, 16)
+	if err == nil {
+		port = strconv.FormatUint(number, 10)
+	} else {
+		port = ""
+	}
+	return host, port, isIP
 }

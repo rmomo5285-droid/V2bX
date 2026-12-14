@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"regexp"
@@ -29,6 +30,8 @@ type Limiter struct {
 	OnlineMinTraffic int64
 	onlineMu         sync.Mutex
 	devices          map[deviceKey]*deviceState
+	recentDevices    recentDevices
+	deviceCounts     map[string]int
 	ruleMu           sync.RWMutex
 	userStateMu      sync.RWMutex
 	abuse            *abuseGuard
@@ -98,11 +101,18 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 	l.userStateMu.Lock()
 	defer l.userStateMu.Unlock()
 
-	for i := range deleted {
-		l.removeUserLocked(tag, deleted[i])
+	replacements := make(map[string]int, len(added))
+	for _, user := range added {
+		replacements[user.Uuid] = user.Id
 	}
-	for i := range added {
-		l.addUserLocked(tag, added[i])
+	for _, user := range deleted {
+		if uid, replaced := replacements[user.Uuid]; replaced && uid == user.Id {
+			continue
+		}
+		l.removeUserLocked(tag, user)
+	}
+	for _, user := range added {
+		l.addUserLocked(tag, user)
 	}
 }
 
@@ -148,7 +158,19 @@ func newUserLimitInfo(user panel.UserInfo) *UserLimitInfo {
 }
 
 func (l *Limiter) addUserLocked(tag string, user panel.UserInfo) {
-	l.UserLimitInfo.Store(format.UserTag(tag, user.Uuid), newUserLimitInfo(user))
+	taguuid := format.UserTag(tag, user.Uuid)
+	if value, ok := l.UserLimitInfo.Load(taguuid); ok && value.(*UserLimitInfo).UID == user.Id {
+		info := value.(*UserLimitInfo)
+		info.mu.Lock()
+		if info.SpeedLimit != user.SpeedLimit {
+			l.SpeedLimiter.Delete(taguuid)
+		}
+		info.SpeedLimit = user.SpeedLimit
+		info.DeviceLimit = user.DeviceLimit
+		info.mu.Unlock()
+		return
+	}
+	l.UserLimitInfo.Store(taguuid, newUserLimitInfo(user))
 	l.UUIDtoUID[user.Uuid] = user.Id
 }
 
@@ -163,11 +185,13 @@ func (l *Limiter) removeUserLocked(tag string, user panel.UserInfo) {
 	l.UserLimitInfo.Delete(taguuid)
 	l.UserOnlineIP.Delete(taguuid)
 	l.onlineMu.Lock()
+	l.recentDevices.remove(taguuid)
 	for key := range l.devices {
 		if key.user == taguuid {
 			delete(l.devices, key)
 		}
 	}
+	delete(l.deviceCounts, taguuid)
 	l.onlineMu.Unlock()
 	l.SpeedLimiter.Delete(taguuid)
 	delete(l.UUIDtoUID, user.Uuid)
@@ -248,14 +272,52 @@ func (l *Limiter) CheckClientConnection(taguuid string) AbuseDecision {
 	if l.abuse == nil {
 		return AbuseDecision{}
 	}
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
+	if _, active := l.UserLimitInfo.Load(taguuid); !active {
+		return AbuseDecision{Reject: true, Reason: "inactive_user"}
+	}
 	return l.abuse.checkClientConnection(taguuid, time.Now())
 }
 
-func (l *Limiter) CheckOutbound(taguuid, destination string) AbuseDecision {
+func (l *Limiter) CheckOutbound(taguuid, destination string, network ...string) AbuseDecision {
 	if l.abuse == nil {
 		return AbuseDecision{}
 	}
-	return l.abuse.checkOutbound(taguuid, destination, time.Now())
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
+	if _, active := l.UserLimitInfo.Load(taguuid); !active {
+		return AbuseDecision{Reject: true, Reason: "inactive_user"}
+	}
+	return l.abuse.checkOutbound(taguuid, destination, time.Now(), network...)
+}
+
+func (l *Limiter) CheckOutboundNetwork(taguuid, network, destination string) AbuseDecision {
+	return l.CheckOutbound(taguuid, destination, network)
+}
+
+// CheckUDPDatagram tracks target fan-out without counting the packet as a new association.
+func (l *Limiter) CheckUDPDatagram(taguuid, destination string) AbuseDecision {
+	if l.abuse == nil {
+		return AbuseDecision{}
+	}
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
+	if _, active := l.UserLimitInfo.Load(taguuid); !active {
+		return AbuseDecision{Reject: true, Reason: "inactive_user"}
+	}
+	return l.abuse.checkOutboundActivity(taguuid, destination, time.Now(), true, false)
+}
+
+// UserLabel returns an audit-safe identifier for an authenticated user key.
+func (l *Limiter) UserLabel(taguuid string) string {
+	if l != nil && l.UserLimitInfo != nil {
+		if value, ok := l.UserLimitInfo.Load(taguuid); ok {
+			return fmt.Sprintf("uid=%d", value.(*UserLimitInfo).UID)
+		}
+	}
+	digest := sha256.Sum256([]byte(taguuid))
+	return fmt.Sprintf("user_hash=%x", digest[:6])
 }
 
 func (l *Limiter) CheckAbuseBlocked(taguuid string) AbuseDecision {
@@ -270,14 +332,16 @@ func (l *Limiter) AbuseGuardEnabled() bool {
 }
 
 func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire time.Time) error {
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
 	taguuid := format.UserTag(tag, uuid)
 	if v, ok := l.UserLimitInfo.Load(taguuid); ok {
 		info := v.(*UserLimitInfo)
 		info.mu.Lock()
 		info.DynamicSpeedLimit = limit
 		info.ExpireTime = expire.Unix()
-		info.mu.Unlock()
 		l.SpeedLimiter.Delete(taguuid)
+		info.mu.Unlock()
 	} else {
 		return errors.New("not found")
 	}
@@ -285,34 +349,40 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 }
 
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
 	// check if ipv4 mapped ipv6
 	ip = strings.TrimPrefix(ip, "::ffff:")
 
 	// check and gen speed limit Bucket
-	nodeLimit := l.SpeedLimit
-	userLimit := 0
-	deviceLimit := 0
-	var uid int
-	if v, ok := l.UserLimitInfo.Load(taguuid); ok {
-		u := v.(*UserLimitInfo)
-		u.mu.Lock()
-		deviceLimit = u.DeviceLimit
-		uid = u.UID
-		if u.ExpireTime < time.Now().Unix() && u.ExpireTime != 0 {
-			u.DynamicSpeedLimit = 0
-			u.ExpireTime = 0
-			l.SpeedLimiter.Delete(taguuid)
-		}
-		userLimit = determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
-		u.mu.Unlock()
-	} else {
+	v, ok := l.UserLimitInfo.Load(taguuid)
+	if !ok {
 		return nil, true
 	}
+	u := v.(*UserLimitInfo)
+	u.mu.Lock()
+	uid, deviceLimit := u.UID, u.DeviceLimit
+	if u.ExpireTime != 0 && u.ExpireTime < time.Now().Unix() {
+		u.DynamicSpeedLimit = 0
+		u.ExpireTime = 0
+		l.SpeedLimiter.Delete(taguuid)
+	}
+	userLimit := determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
+	limit := int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
+	if limit > 0 {
+		if value, ok := l.SpeedLimiter.Load(taguuid); ok {
+			Bucket = value.(*ratelimit.Bucket)
+		} else {
+			Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit)
+			l.SpeedLimiter.Store(taguuid, Bucket)
+		}
+	}
+	u.mu.Unlock()
 	if noSSUDP {
 		// Store online user for device limit
 		newipMap := new(sync.Map)
 		newipMap.Store(ip, uid)
-		aliveIp := l.AliveCount(uid)
+		aliveIp := l.AliveList[uid]
 		knownDevice := l.hasActiveDevice(taguuid, ip)
 		// If any device is online
 		if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newipMap); loaded {
@@ -344,18 +414,7 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 		}
 	}
 
-	limit := int64(determineSpeedLimit(nodeLimit, userLimit)) * 1000000 / 8 // If you need the Speed limit
-	if limit > 0 {
-		Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit) // Byte/s
-		if v, ok := l.SpeedLimiter.LoadOrStore(taguuid, Bucket); ok {
-			return v.(*ratelimit.Bucket), false
-		} else {
-			l.SpeedLimiter.Store(taguuid, Bucket)
-			return Bucket, false
-		}
-	} else {
-		return nil, false
-	}
+	return Bucket, false
 }
 
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {

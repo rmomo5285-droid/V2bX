@@ -20,8 +20,14 @@ type AbuseGuardConfig struct {
 	MaxDistinctDestinations int  `json:"MaxDistinctDestinations"`
 	MaxDistinctIPTargets    int  `json:"MaxDistinctIPTargets"`
 	MaxDistinctPorts        int  `json:"MaxDistinctPorts"`
-	BlockSeconds            int  `json:"BlockSeconds"`
-	MaxTrackedUsers         int  `json:"MaxTrackedUsers"`
+	// UDP-specific target limits override the TCP-compatible values above.
+	// MaxUDPDistinctPorts defaults to disabled. A negative value disables the
+	// corresponding limit. Zero selects the default or compatibility fallback.
+	MaxUDPDistinctDestinations int `json:"MaxUDPDistinctDestinations"`
+	MaxUDPDistinctIPTargets    int `json:"MaxUDPDistinctIPTargets"`
+	MaxUDPDistinctPorts        int `json:"MaxUDPDistinctPorts"`
+	BlockSeconds               int `json:"BlockSeconds"`
+	MaxTrackedUsers            int `json:"MaxTrackedUsers"`
 }
 
 type RecorderConfig struct {

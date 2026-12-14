@@ -207,6 +207,7 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	if err != nil {
 		return nil, err
 	}
+	resolve = cachedOutboundResolver(resolve)
 	// Outbounds
 	var obs []outbounds.OutboundEntry
 	if len(c.Outbounds) == 0 {
@@ -443,6 +444,8 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 	}
 	streamUsers := traffic.StreamUsers
 	requestHook := newPolicyRequestHook(n.Tag, sniffHook, streamUsers, n.Logger)
+	requestHook.events = traffic.EventLogger
+	requestHook.auth = traffic.auth
 	Outbound, err := n.getOutboundConfig(c)
 	if err != nil {
 		return nil, err
