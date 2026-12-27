@@ -46,3 +46,50 @@ func TestConf_Watch(t *testing.T) {
 		t.Fatal("timed out waiting for config reload")
 	}
 }
+
+func TestXrayConfigDefaultLog(t *testing.T) {
+	cfg := NewXrayConfig()
+	if cfg.LogConfig.Level != "error" || cfg.LogConfig.AccessPath != "none" || cfg.LogConfig.ErrorPath != "none" {
+		t.Fatalf("unexpected default xray log config: %+v", cfg.LogConfig)
+	}
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "missing log section",
+			raw:  `{"Cores":[{"Type":"xray"}]}`,
+			want: "error",
+		},
+		{
+			name: "only log level set",
+			raw:  `{"Cores":[{"Type":"xray","Log":{"Level":"warning"}}]}`,
+			want: "warning",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatalf("write temp config: %v", err)
+			}
+			c := New()
+			if err := c.LoadFromPath(path); err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if len(c.CoresConfig) != 1 || c.CoresConfig[0].XrayConfig == nil {
+				t.Fatalf("expected 1 xray core config, got %+v", c.CoresConfig)
+			}
+			logCfg := c.CoresConfig[0].XrayConfig.LogConfig
+			if logCfg.Level != tc.want {
+				t.Fatalf("expected Level=%q, got %q", tc.want, logCfg.Level)
+			}
+			if logCfg.AccessPath != "none" || logCfg.ErrorPath != "none" {
+				t.Fatalf("expected AccessPath/ErrorPath=none, got %+v", logCfg)
+			}
+		})
+	}
+}

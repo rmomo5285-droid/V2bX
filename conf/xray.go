@@ -27,9 +27,9 @@ type XrayConnectionConfig struct {
 func NewXrayConfig() *XrayConfig {
 	return &XrayConfig{
 		LogConfig: &XrayLogConfig{
-			Level:      "warning",
-			AccessPath: "",
-			ErrorPath:  "",
+			Level:      "error",
+			AccessPath: "none",
+			ErrorPath:  "none",
 		},
 		AssetPath:          "/etc/V2bX/",
 		DnsConfigPath:      "",
