@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/masq"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/outbounds"
+	"github.com/apernet/hysteria/extras/v2/outbounds/acl"
 	"github.com/apernet/hysteria/extras/v2/sniff"
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 	"go.uber.org/zap"
@@ -261,18 +263,30 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	}
 
 	if c.ACL.File != "" {
-		acl, err := outbounds.NewACLEngineFromFile(c.ACL.File, obs, gLoader)
+		rawACL, err := os.ReadFile(c.ACL.File)
 		if err != nil {
 			return nil, err
 		}
-		uOb = acl
+		rules, err := acl.TranslateText(string(rawACL), c.ACL.File)
+		if err != nil {
+			return nil, err
+		}
+		aclEngine, err := outbounds.NewACLEngine(rules, obs, gLoader)
+		if err != nil {
+			return nil, err
+		}
+		uOb = aclEngine
 	} else if len(c.ACL.Inline) > 0 {
 		n.Logger.Debug("found ACL Inline:", zap.Strings("Inline", c.ACL.Inline))
-		acl, err := outbounds.NewACLEngineFromString(strings.Join(c.ACL.Inline, "\n"), obs, gLoader)
+		rules, err := acl.TranslateText(strings.Join(c.ACL.Inline, "\n"), "inline")
 		if err != nil {
 			return nil, err
 		}
-		uOb = acl
+		aclEngine, err := outbounds.NewACLEngine(rules, obs, gLoader)
+		if err != nil {
+			return nil, err
+		}
+		uOb = aclEngine
 	} else {
 		// No ACL, use the first outbound
 		uOb = obs[0].Outbound

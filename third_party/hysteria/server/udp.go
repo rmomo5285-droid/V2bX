@@ -16,9 +16,7 @@ import (
 const (
 	idleCleanupInterval = 1 * time.Second
 	maxSessionACLCache  = 256
-	// Bound incomplete fragment sessions as well as established associations;
-	// neither can bypass this per-QUIC allocation limit by deferring the hook.
-	maxUDPSessions = 1024
+	maxUDPSessions      = 1024
 )
 
 type udpIO interface {
@@ -238,6 +236,8 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 func (e *udpSessionEntry) receiveLoop() {
 	udpBuf := make([]byte, protocol.MaxUDPSize)
 	msgBuf := make([]byte, protocol.MaxUDPSize)
+	// Reused for every packet, SendMessage does not keep it
+	msg := &protocol.UDPMessage{}
 	for {
 		udpN, rAddr, err := e.conn.ReadFrom(udpBuf)
 		if err != nil {
@@ -253,7 +253,7 @@ func (e *udpSessionEntry) receiveLoop() {
 			rAddr = e.OriginalAddr
 		}
 
-		msg := &protocol.UDPMessage{
+		*msg = protocol.UDPMessage{
 			SessionID: e.ID,
 			PacketID:  0,
 			FragID:    0,

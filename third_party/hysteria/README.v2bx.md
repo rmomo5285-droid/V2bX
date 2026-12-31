@@ -1,6 +1,6 @@
 # V2bX Hysteria core patch
 
-Based on `github.com/apernet/hysteria/core/v2 v2.13.0`, preserving the upstream
+Based on `github.com/apernet/hysteria/core/v2 v2.14.1`, preserving the upstream
 license and module layout. V2bX adds the optional `AuthenticatedRequestHook`
 interface. Existing upstream `RequestHook` implementations remain compatible.
 

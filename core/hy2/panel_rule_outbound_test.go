@@ -21,14 +21,14 @@ type outboundStub struct {
 	udpDenied string
 }
 
-func (o *outboundStub) CheckUDP(reqAddr string) error {
+func (o *outboundStub) CheckUDP(_ *server.RequestInfo, reqAddr string) error {
 	if reqAddr == o.udpDenied {
 		return errSafetyRuleRejected
 	}
 	return nil
 }
 
-func (o *outboundStub) TCP(reqAddr string) (net.Conn, error) {
+func (o *outboundStub) TCP(_ *server.RequestInfo, reqAddr string) (net.Conn, error) {
 	o.tcpCalls = append(o.tcpCalls, reqAddr)
 	if o.tcpErr != nil {
 		return nil, o.tcpErr
@@ -38,7 +38,7 @@ func (o *outboundStub) TCP(reqAddr string) (net.Conn, error) {
 	return left, nil
 }
 
-func (o *outboundStub) UDP(reqAddr string) (server.UDPConn, error) {
+func (o *outboundStub) UDP(_ *server.RequestInfo, reqAddr string) (server.UDPConn, error) {
 	o.udpCalls = append(o.udpCalls, reqAddr)
 	if o.udpConn == nil {
 		o.udpConn = &udpConnStub{}
@@ -64,7 +64,7 @@ func (c *udpConnStub) Close() error { return nil }
 func TestPanelRuleUDPConnChecksWrappedACLWhenTargetChanges(t *testing.T) {
 	o, stub := newPanelRuleOutboundForTest(t, panel.Rules{})
 	stub.udpDenied = "denied.example:443"
-	conn, err := o.UDP("allowed.example:443")
+	conn, err := o.UDP(nil, "allowed.example:443")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestPanelRuleOutboundRejectsDomainBeforeTCPDial(t *testing.T) {
 		Regexp: []string{`(?i)(^|\.)blocked\.example$`},
 	})
 
-	conn, err := o.TCP("api.blocked.example:443")
+	conn, err := o.TCP(nil, "api.blocked.example:443")
 	if conn != nil {
 		_ = conn.Close()
 		t.Fatal("rejected TCP request returned a connection")
@@ -114,7 +114,7 @@ func TestPanelRuleOutboundAllowsUnmatchedTCP(t *testing.T) {
 		Regexp: []string{`(?i)(^|\.)blocked\.example$`},
 	})
 
-	conn, err := o.TCP("www.bilibili.com:443")
+	conn, err := o.TCP(nil, "www.bilibili.com:443")
 	if err != nil {
 		t.Fatalf("allowed TCP request failed: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestPanelRuleOutboundPreservesResolvedSafetyRejection(t *testing.T) {
 		Host: "rebind.example", Port: 443,
 		ResolveInfo: &outbounds.ResolveInfo{IPv4: net.ParseIP("169.254.169.254")},
 	})
-	_, err := o.TCP("rebind.example:443")
+	_, err := o.TCP(nil, "rebind.example:443")
 	var safety *limiter.DestinationSafetyError
 	if !errors.Is(err, errSafetyRuleRejected) || errors.Is(err, errOutboundDialFailed) ||
 		!errors.As(err, &safety) || safety.Target != "169.254.169.254:443" {
@@ -142,7 +142,7 @@ func TestPanelRuleOutboundPreservesResolvedSafetyRejection(t *testing.T) {
 func TestPanelRuleOutboundRejectsPrivateTargetsAndSMTP(t *testing.T) {
 	o, stub := newPanelRuleOutboundForTest(t, panel.Rules{})
 	for _, target := range []string{"127.0.0.1:443", "169.254.169.254:80", "[fc00::1]:443", "198.51.100.10:25"} {
-		conn, err := o.TCP(target)
+		conn, err := o.TCP(nil, target)
 		if conn != nil {
 			_ = conn.Close()
 			t.Fatalf("unsafe target %s returned a connection", target)
@@ -165,7 +165,7 @@ func TestPanelRuleOutboundChecksEveryUDPWrite(t *testing.T) {
 		Regexp: []string{`^blocked\.example$`},
 	})
 
-	conn, err := o.UDP("allowed.example:53")
+	conn, err := o.UDP(nil, "allowed.example:53")
 	if err != nil {
 		t.Fatalf("create UDP outbound: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestPanelRuleOutboundBoundsTargetsWithinOneUDPSession(t *testing.T) {
 	}
 	stub := &outboundStub{}
 	o := &panelRuleOutbound{tag: "hy2-udp-flow-test", outbound: stub}
-	conn, err := o.UDP("1.1.1.1:53")
+	conn, err := o.UDP(nil, "1.1.1.1:53")
 	if err != nil {
 		t.Fatalf("create UDP outbound: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestPanelRuleOutboundDoesNotTreatTransportAsApplicationProtocol(t *testing.
 		Protocol: []string{"udp"},
 	})
 
-	conn, err := o.UDP("1.1.1.1:53")
+	conn, err := o.UDP(nil, "1.1.1.1:53")
 	if err != nil {
 		t.Fatalf("transport-only UDP request was rejected: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestPanelRuleOutboundPreservesIPv6Host(t *testing.T) {
 		Regexp: []string{`^2606:4700:4700::1111$`},
 	})
 
-	conn, err := o.TCP("[2606:4700:4700::1111]:443")
+	conn, err := o.TCP(nil, "[2606:4700:4700::1111]:443")
 	if conn != nil {
 		_ = conn.Close()
 	}

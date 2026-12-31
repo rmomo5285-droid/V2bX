@@ -26,11 +26,11 @@ type panelRuleOutbound struct {
 	logger   *zap.Logger
 }
 
-func (o *panelRuleOutbound) TCP(reqAddr string) (net.Conn, error) {
+func (o *panelRuleOutbound) TCP(info *server.RequestInfo, reqAddr string) (net.Conn, error) {
 	if err := o.check("tcp", reqAddr); err != nil {
 		return nil, err
 	}
-	conn, err := o.outbound.TCP(reqAddr)
+	conn, err := o.outbound.TCP(info, reqAddr)
 	if err != nil {
 		if policyRejectionReason(err) != "" {
 			return nil, err
@@ -41,18 +41,18 @@ func (o *panelRuleOutbound) TCP(reqAddr string) (net.Conn, error) {
 }
 
 // CheckUDP also checks the configured Hysteria ACL when a session changes target.
-func (o *panelRuleOutbound) CheckUDP(reqAddr string) error {
+func (o *panelRuleOutbound) CheckUDP(info *server.RequestInfo, reqAddr string) error {
 	if err := o.check("udp", reqAddr); err != nil {
 		return err
 	}
-	return o.outbound.CheckUDP(reqAddr)
+	return o.outbound.CheckUDP(info, reqAddr)
 }
 
-func (o *panelRuleOutbound) UDP(reqAddr string) (server.UDPConn, error) {
+func (o *panelRuleOutbound) UDP(info *server.RequestInfo, reqAddr string) (server.UDPConn, error) {
 	if err := o.check("udp", reqAddr); err != nil {
 		return nil, err
 	}
-	conn, err := o.outbound.UDP(reqAddr)
+	conn, err := o.outbound.UDP(info, reqAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +64,7 @@ func (o *panelRuleOutbound) UDP(reqAddr string) (server.UDPConn, error) {
 	return &panelRuleUDPConn{
 		UDPConn: conn,
 		check: func(reqAddr string) error {
-			return o.CheckUDP(reqAddr)
+			return o.CheckUDP(info, reqAddr)
 		},
 		flow:   limit.NewUDPFlowGuard(),
 		tag:    o.tag,
