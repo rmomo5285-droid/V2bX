@@ -19,7 +19,6 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -149,7 +148,8 @@ var _ buf.TimeoutReader = (*onlineReader)(nil)
 
 type blockedTestHandler struct{ testHandler }
 
-func (*blockedTestHandler) GetOutbound() proxy.Outbound { return &blackhole.Handler{} }
+func (*blockedTestHandler) Tag() string                 { return "block" }
+func (*blockedTestHandler) GetOutbound() proxy.Outbound { return nil }
 
 func TestXrayBlockedRouteDoesNotConsumeDeviceOrOutboundLimits(t *testing.T) {
 	limiter.Init()

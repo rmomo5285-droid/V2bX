@@ -11,7 +11,10 @@ import (
 	"github.com/InazumaV/V2bX/common/format"
 	vCore "github.com/InazumaV/V2bX/core"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/proxy"
+	"github.com/xtls/xray-core/proxy/anytls"
+	"github.com/xtls/xray-core/proxy/tuic"
 )
 
 func (c *Xray) GetUserManager(tag string) (proxy.UserManager, error) {
@@ -174,6 +177,10 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 			p.Users,
 			p.Shadowsocks.Cipher,
 			p.Shadowsocks.ServerKey)
+	case "anytls":
+		users = buildAnyTLSUsers(p.Tag, p.Users)
+	case "tuic":
+		users = buildTuicUsers(p.Tag, p.Users)
 	default:
 		return 0, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
 	}
@@ -195,4 +202,33 @@ func (c *Xray) AddUsers(p *vCore.AddUsersParams) (added int, err error) {
 		}
 	}
 	return len(users), nil
+}
+
+func buildAnyTLSUsers(tag string, userInfo []panel.UserInfo) []*protocol.User {
+	users := make([]*protocol.User, len(userInfo))
+	for i := range userInfo {
+		users[i] = &protocol.User{
+			Level: 0,
+			Email: format.UserTag(tag, userInfo[i].Uuid),
+			Account: serial.ToTypedMessage(&anytls.Account{
+				Password: userInfo[i].Uuid,
+			}),
+		}
+	}
+	return users
+}
+
+func buildTuicUsers(tag string, userInfo []panel.UserInfo) []*protocol.User {
+	users := make([]*protocol.User, len(userInfo))
+	for i := range userInfo {
+		users[i] = &protocol.User{
+			Level: 0,
+			Email: format.UserTag(tag, userInfo[i].Uuid),
+			Account: serial.ToTypedMessage(&tuic.Account{
+				Uuid:     userInfo[i].Uuid,
+				Password: userInfo[i].Uuid,
+			}),
+		}
+	}
+	return users
 }

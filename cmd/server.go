@@ -124,9 +124,8 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	log.Info("Nodes started")
 	xdns := os.Getenv("XRAY_DNS_PATH")
-	sdns := os.Getenv("SING_DNS_PATH")
 	if watch {
-		err = c.WatchContext(ctx, config, xdns, sdns, func(next *conf.Conf) {
+		err = c.WatchContext(ctx, config, xdns, "", func(next *conf.Conf) {
 			lifecycle.Lock()
 			defer lifecycle.Unlock()
 			if ctx.Err() != nil {

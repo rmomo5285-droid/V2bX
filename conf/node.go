@@ -117,7 +117,6 @@ type Options struct {
 	LimitConfig            LimitConfig     `json:"LimitConfig"`
 	RawOptions             json.RawMessage `json:"RawOptions"`
 	XrayOptions            *XrayOptions    `json:"XrayOptions"`
-	SingOptions            *SingOptions    `json:"SingOptions"`
 	Hysteria2ConfigPath    string          `json:"Hysteria2ConfigPath"`
 	CertConfig             *CertConfig     `json:"CertConfig"`
 }
@@ -133,8 +132,7 @@ func (o *Options) UnmarshalJSON(data []byte) error {
 		o.XrayOptions = NewXrayOptions()
 		return json.Unmarshal(data, o.XrayOptions)
 	case "sing":
-		o.SingOptions = NewSingOptions()
-		return json.Unmarshal(data, o.SingOptions)
+		return fmt.Errorf("sing core has been removed; use xray or hysteria2")
 	case "hysteria2":
 		o.RawOptions = data
 		return nil

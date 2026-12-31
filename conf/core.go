@@ -2,13 +2,13 @@ package conf
 
 import (
 	"encoding/json"
+	"fmt"
 )
 
 type CoreConfig struct {
 	Type            string           `json:"Type"`
 	Name            string           `json:"Name"`
 	XrayConfig      *XrayConfig      `json:"-"`
-	SingConfig      *SingConfig      `json:"-"`
 	Hysteria2Config *Hysteria2Config `json:"-"`
 }
 
@@ -24,8 +24,7 @@ func (c *CoreConfig) UnmarshalJSON(b []byte) error {
 		c.XrayConfig = NewXrayConfig()
 		return json.Unmarshal(b, c.XrayConfig)
 	case "sing":
-		c.SingConfig = NewSingConfig()
-		return json.Unmarshal(b, c.SingConfig)
+		return fmt.Errorf("sing core has been removed; use xray (supports vless/vmess/trojan/shadowsocks/anytls/tuic) or hysteria2")
 	case "hysteria2":
 		c.Hysteria2Config = NewHysteria2Config()
 		return json.Unmarshal(b, c.Hysteria2Config)

@@ -1,4 +1,4 @@
-//go:build windows && sing && xray && hysteria2
+//go:build windows && xray && hysteria2
 
 package limiter_test
 

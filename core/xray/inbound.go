@@ -37,8 +37,14 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 	case "shadowsocks":
 		err = buildShadowsocks(option, nodeInfo, in)
 		network = "tcp"
+	case "anytls":
+		err = buildAnyTLS(nodeInfo, in)
+		network = "tcp"
+	case "tuic":
+		err = buildTuic(nodeInfo, in)
+		network = "tuic"
 	default:
-		return nil, fmt.Errorf("unsupported node type: %s, Only support: V2ray, Trojan, Shadowsocks", nodeInfo.Type)
+		return nil, fmt.Errorf("unsupported node type: %s, Only support: vmess, vless, trojan, shadowsocks, anytls, tuic", nodeInfo.Type)
 	}
 	if err != nil {
 		return nil, err
@@ -91,11 +97,13 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 			} //Enable proxy protocol
 		}
 	default:
-		if in.StreamSetting.SocketSettings == nil {
-			in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
+		if acceptProxyProtocol || option.XrayOptions.EnableTFO {
+			if in.StreamSetting.SocketSettings == nil {
+				in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
+			}
+			in.StreamSetting.SocketSettings.AcceptProxyProtocol = acceptProxyProtocol
+			in.StreamSetting.SocketSettings.TFO = option.XrayOptions.EnableTFO
 		}
-		in.StreamSetting.SocketSettings.AcceptProxyProtocol = acceptProxyProtocol
-		in.StreamSetting.SocketSettings.TFO = option.XrayOptions.EnableTFO
 	}
 	if nodeInfo.Common != nil && len(nodeInfo.Common.TrustedXForwardedFor) > 0 {
 		if in.StreamSetting.SocketSettings == nil {
@@ -130,6 +138,10 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 					return nil, fmt.Errorf("parse ECH server keys: %w", echErr)
 				}
 				tlsConfig.ECHServerKeys = echKeys
+			}
+			if nodeInfo.Type == "tuic" {
+				alpnList := coreConf.StringList{"h3"}
+				tlsConfig.ALPN = &alpnList
 			}
 			in.StreamSetting.Security = "tls"
 			in.StreamSetting.TLSSettings = tlsConfig
@@ -492,4 +504,37 @@ func buildTrojanFallbacks(fallbackConfigs []conf.FallBackConfigForXray) ([]*core
 		}
 	}
 	return trojanFallBacks, nil
+}
+
+func buildAnyTLS(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
+	inbound.Protocol = "anytls"
+	settings := &coreConf.AnyTLSServerConfig{}
+	if nodeInfo.AnyTls != nil {
+		settings.PaddingScheme = nodeInfo.AnyTls.PaddingScheme
+	}
+	t := coreConf.TransportProtocol("tcp")
+	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
+	sets, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("marshal anytls settings error: %s", err)
+	}
+	inbound.Settings = (*json.RawMessage)(&sets)
+	return nil
+}
+
+func buildTuic(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
+	inbound.Protocol = "tuic"
+	settings := &coreConf.TuicServerConfig{}
+	if nodeInfo.Tuic != nil {
+		settings.CongestionControl = nodeInfo.Tuic.CongestionControl
+		settings.ZeroRttHandshake = nodeInfo.Tuic.ZeroRTTHandshake
+	}
+	t := coreConf.TransportProtocol("tuic")
+	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}
+	sets, err := json.Marshal(settings)
+	if err != nil {
+		return fmt.Errorf("marshal tuic settings error: %s", err)
+	}
+	inbound.Settings = (*json.RawMessage)(&sets)
+	return nil
 }

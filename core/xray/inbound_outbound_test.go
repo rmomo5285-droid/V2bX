@@ -145,3 +145,47 @@ func TestBuildOutboundMovesDomainStrategyToSocketSettings(t *testing.T) {
 		t.Fatalf("ipv6 auto strategy = %q, want UseIPv4v6", got)
 	}
 }
+
+func TestBuildInboundAndUsersForAnyTLSAndTuic(t *testing.T) {
+	anyInfo := &panel.NodeInfo{
+		Id:       10,
+		Type:     "anytls",
+		Security: panel.Tls,
+		Common:   &panel.CommonNode{Host: "example.com", ServerPort: 443},
+		AnyTls: &panel.AnyTlsNode{
+			CommonNode:    panel.CommonNode{Host: "example.com", ServerPort: 443},
+			PaddingScheme: []string{"stop=8", "0=30-30"},
+		},
+	}
+	opts := &conf.Options{
+		ListenIP:    "127.0.0.1",
+		XrayOptions: conf.NewXrayOptions(),
+		CertConfig:  &conf.CertConfig{CertMode: "none"},
+	}
+	if _, err := buildInbound(opts, anyInfo, "anytls-test"); err != nil {
+		t.Fatalf("buildInbound anytls: %v", err)
+	}
+	anyUsers := buildAnyTLSUsers("anytls-test", []panel.UserInfo{{Id: 1, Uuid: "secret-pass"}})
+	if len(anyUsers) != 1 || anyUsers[0].Email != "anytls-test|secret-pass" {
+		t.Fatalf("unexpected anytls users: %#v", anyUsers)
+	}
+
+	tuicInfo := &panel.NodeInfo{
+		Id:       11,
+		Type:     "tuic",
+		Security: panel.Tls,
+		Common:   &panel.CommonNode{Host: "example.com", ServerPort: 8443},
+		Tuic: &panel.TuicNode{
+			CommonNode:        panel.CommonNode{Host: "example.com", ServerPort: 8443},
+			CongestionControl: "bbr",
+			ZeroRTTHandshake:  true,
+		},
+	}
+	if _, err := buildInbound(opts, tuicInfo, "tuic-test"); err != nil {
+		t.Fatalf("buildInbound tuic: %v", err)
+	}
+	tuicUsers := buildTuicUsers("tuic-test", []panel.UserInfo{{Id: 2, Uuid: "11111111-1111-1111-1111-111111111111"}})
+	if len(tuicUsers) != 1 {
+		t.Fatalf("unexpected tuic users: %#v", tuicUsers)
+	}
+}

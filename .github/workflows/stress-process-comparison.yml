@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 25
     env:
       GOEXPERIMENT: jsonv2
-      GOFLAGS: -tags=http2legacy,sing,xray,hysteria2,with_quic,with_grpc,with_utls,with_wireguard,with_acme,with_gvisor
+      GOFLAGS: -tags=xray,hysteria2
       GOMAXPROCS: ${{ matrix.procs }}
       V2BX_STRESS: '1'
       V2BX_STRESS_SECONDS: '3'

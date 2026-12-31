@@ -31,7 +31,6 @@ import (
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -179,6 +178,16 @@ func xrayNetworkName(n net.Network) string {
 		return "udp"
 	}
 	return "tcp"
+}
+
+func isBlockedOutbound(outTag string, selected proxy.Outbound) bool {
+	if strings.EqualFold(outTag, "block") {
+		return true
+	}
+	if selected == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(fmt.Sprintf("%T", selected)), "blackhole")
 }
 
 func selectedProxy(h outbound.Handler) proxy.Outbound {
@@ -759,7 +768,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 		sourceIP := sessionInbound.Source.Address.IP().String()
 		userEmail := sessionInbound.User.Email
 		selected := selectedProxy(handler)
-		if _, blocked := selected.(*blackhole.Handler); blocked {
+		if isBlockedOutbound(outTag, selected) {
 			l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
 				StartTime:      cs.start,
 				OrigDestIP:     origDestIP,

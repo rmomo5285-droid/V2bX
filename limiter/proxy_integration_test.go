@@ -1,4 +1,4 @@
-//go:build sing && xray && hysteria2
+//go:build xray && hysteria2
 
 package limiter_test
 
@@ -50,7 +50,7 @@ func TestThreeCoreProxyForwarding(t *testing.T) {
 			go func() { defer c.Close(); io.Copy(c, c) }()
 		}
 	}()
-	for _, kind := range []string{"xray", "sing", "hysteria2"} {
+	for _, kind := range []string{"xray", "hysteria2"} {
 		t.Run(kind, func(t *testing.T) {
 			f := startProxyFixture(t, kind, echo.Addr().String())
 			connection, err := f.dial()
@@ -145,7 +145,7 @@ func startProxyFixture(t *testing.T, kind, target string, billing ...*proxyBilli
 		}
 	}))
 	t.Cleanup(apiServer.Close)
-	cfg := conf.CoreConfig{Type: kind, XrayConfig: conf.NewXrayConfig(), SingConfig: conf.NewSingConfig(), Hysteria2Config: conf.NewHysteria2Config()}
+	cfg := conf.CoreConfig{Type: kind, XrayConfig: conf.NewXrayConfig(), Hysteria2Config: conf.NewHysteria2Config()}
 	cfg.XrayConfig.LogConfig.AccessPath = "none"
 	cfg.XrayConfig.LogConfig.Level = "error"
 	// The updated Xray fork also blocks loopback in freedom by default.
@@ -178,7 +178,7 @@ func startProxyFixture(t *testing.T, kind, target string, billing ...*proxyBilli
 		cert.KeyFile = filepath.Join(t.TempDir(), "key.pem")
 	}
 	tag := "test-" + kind
-	controller := node.NewController(backend, api, &conf.Options{Name: tag, ListenIP: "127.0.0.1", SendIP: "0.0.0.0", Core: kind, ReportMinTraffic: reportMin, XrayOptions: &conf.XrayOptions{DisableSniffing: true}, SingOptions: &conf.SingOptions{}, CertConfig: cert})
+	controller := node.NewController(backend, api, &conf.Options{Name: tag, ListenIP: "127.0.0.1", SendIP: "0.0.0.0", Core: kind, ReportMinTraffic: reportMin, XrayOptions: &conf.XrayOptions{DisableSniffing: true}, CertConfig: cert})
 	if err := controller.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestThreeCoreProxyAsymmetricTailBilling(t *testing.T) {
 	defer limiter.AllowLoopbackForTest()()
 	const uploadBytes, downloadBytes = 331, 1777
 	want := [2]int64{uploadBytes, downloadBytes}
-	for _, kind := range []string{"xray", "sing", "hysteria2"} {
+	for _, kind := range []string{"xray", "hysteria2"} {
 		for _, edge := range []string{"shutdown", "user-revocation"} {
 			t.Run(kind+"/"+edge, func(t *testing.T) {
 				events := testaccesslog.Start(t)

@@ -1,4 +1,4 @@
-//go:build sing && xray && hysteria2
+//go:build xray && hysteria2
 
 package limiter_test
 
@@ -133,7 +133,7 @@ func TestProxyStress(t *testing.T) {
 		}
 	}()
 	var results []stressResult
-	for _, kind := range []string{"xray", "sing", "hysteria2"} {
+	for _, kind := range []string{"xray", "hysteria2"} {
 		for _, mode := range []string{"persistent", "churn"} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				f := startProxyFixture(t, kind, echo.Addr().String())

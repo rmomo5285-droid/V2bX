@@ -5,33 +5,30 @@
   },
   "Cores": [
     {
-      "Type": "sing",
+      "Type": "xray",
       "Log": {
-        "Level": "info",
-        "Timestamp": true
+        "Level": "error",
+        "AccessPath": "none",
+        "ErrorPath": "none"
       },
-      "NTP": {
-        "Enable": false,
-        "Server": "time.apple.com",
-        "ServerPort": 0
-      },
-      "OriginalPath": "/etc/V2bX/sing_origin.json"
+      "AssetPath": "/etc/V2bX/"
+    },
+    {
+      "Type": "hysteria2"
     }
   ],
   "Nodes": [
     {
-      "Core": "sing",
+      "Core": "xray",
       "ApiHost": "http://127.0.0.1",
       "ApiKey": "test",
       "NodeID": 33,
-      "NodeType": "shadowsocks",
+      "NodeType": "vless",
       "Timeout": 30,
       "ListenIP": "0.0.0.0",
       "SendIP": "0.0.0.0",
       "DeviceOnlineMinTraffic": 200,
-      "MinReportTraffic": 0,
-      "TCPFastOpen": false,
-      "SniffEnabled": true,
+      "ReportMinTraffic": 0,
       "CertConfig": {
         "CertMode": "self",
         "RejectUnknownSni": false,
