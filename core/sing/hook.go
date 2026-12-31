@@ -160,6 +160,30 @@ func (h *HookServer) RoutedConnection(_ context.Context, conn net.Conn, m adapte
 			return rejectedConn{conn}
 		}
 	}
+	if l.CheckPortRule("tcp", m.Destination.Port) {
+		recordRejectedDestination(l, taguuid, m, "tcp", "panel_port", outTag)
+		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_port"); shouldLog {
+			log.Error(fmt.Sprintf(
+				"Panel port rule rejected user %s target %s: reason=panel_port suppressed=%d",
+				l.UserLabel(taguuid),
+				destination,
+				suppressed))
+		}
+		conn.Close()
+		return rejectedConn{conn}
+	}
+	if l.CheckIPRule(m.Destination.AddrString()) {
+		recordRejectedDestination(l, taguuid, m, "tcp", "panel_ip", outTag)
+		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_ip"); shouldLog {
+			log.Error(fmt.Sprintf(
+				"Panel IP rule rejected user %s target %s: reason=panel_ip suppressed=%d",
+				l.UserLabel(taguuid),
+				destination,
+				suppressed))
+		}
+		conn.Close()
+		return rejectedConn{conn}
+	}
 	if l.CheckDomainRule(destStr) {
 		recordRejectedDestination(l, taguuid, m, "tcp", "panel_domain", outTag)
 		if shouldLog, suppressed := l.ShouldLogRejection(taguuid, "panel_domain"); shouldLog {

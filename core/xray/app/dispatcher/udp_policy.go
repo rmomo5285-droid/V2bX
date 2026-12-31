@@ -113,6 +113,12 @@ func (r *udpPolicyReader) rejectionReason(destination net.Destination, target st
 	if reason, reject := limiter.CheckSafetyDestination("udp", target); reject {
 		return "safety:" + reason
 	}
+	if r.limiter.HasPortRules() && r.limiter.CheckPortRule("udp", uint16(destination.Port)) {
+		return "panel_port"
+	}
+	if r.limiter.HasIPRules() && destination.Address != nil && r.limiter.CheckIPRule(destination.Address.String()) {
+		return "panel_ip"
+	}
 	if r.limiter.HasDomainRules() && r.limiter.CheckDomainRule(destination.Address.String()) {
 		return "panel_domain"
 	}

@@ -1,16 +1,47 @@
 package xray
 
 import (
-	"fmt"
-
-	"encoding/json"
+	"net"
+	"strings"
 
 	conf2 "github.com/InazumaV/V2bX/conf"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
 )
 
-// BuildOutbound build freedom outbund config for addoutbound
+func hasPublicIPv6() bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipNet.IP
+		if ip.To4() == nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !ip.IsPrivate() {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveFreedomDomainStrategy(opts *conf2.XrayOptions, hasIPv6 bool) string {
+	if opts == nil || !opts.EnableDNS {
+		return "AsIs"
+	}
+	strategy := strings.TrimSpace(opts.DNSType)
+	if strategy == "" || strings.EqualFold(strategy, "Auto") {
+		if hasIPv6 {
+			return "UseIPv4v6"
+		}
+		return "UseIPv4"
+	}
+	return strategy
+}
+
+// BuildOutbound build freedom outbound config for addoutbound
 func buildOutbound(config *conf2.Options, tag string) (*core.OutboundHandlerConfig, error) {
 	outboundDetourConfig := &conf.OutboundDetourConfig{}
 	outboundDetourConfig.Protocol = "freedom"
@@ -21,23 +52,11 @@ func buildOutbound(config *conf2.Options, tag string) (*core.OutboundHandlerConf
 		outboundDetourConfig.SendThrough = &config.SendIP
 	}
 
-	// Freedom Protocol setting
-	var domainStrategy = "Asis"
-	if config.XrayOptions.EnableDNS {
-		if config.XrayOptions.DNSType != "" {
-			domainStrategy = config.XrayOptions.DNSType
-		} else {
-			domainStrategy = "UseIP"
-		}
+	domainStrategy := resolveFreedomDomainStrategy(config.XrayOptions, hasPublicIPv6())
+	outboundDetourConfig.StreamSetting = &conf.StreamConfig{
+		SocketSettings: &conf.SocketConfig{
+			DomainStrategy: domainStrategy,
+		},
 	}
-	proxySetting := &conf.FreedomConfig{
-		DomainStrategy: domainStrategy,
-	}
-	var setting json.RawMessage
-	setting, err := json.Marshal(proxySetting)
-	if err != nil {
-		return nil, fmt.Errorf("marshal proxy config error: %s", err)
-	}
-	outboundDetourConfig.Settings = &setting
 	return outboundDetourConfig.Build()
 }

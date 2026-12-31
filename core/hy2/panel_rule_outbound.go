@@ -81,6 +81,12 @@ func (o *panelRuleOutbound) check(network, reqAddr string) error {
 	if reason, reject := limiter.CheckSafetyDestination(network, reqAddr); reject {
 		return safetyRuleRejection(reason, reqAddr)
 	}
+	if port, reject := l.CheckPortTarget(network, reqAddr); reject {
+		return fmt.Errorf("%w: %s/%d", errPanelRuleRejected, network, port)
+	}
+	if l.CheckIPRule(destination) {
+		return fmt.Errorf("%w: %s", errPanelRuleRejected, destination)
+	}
 	if l.CheckDomainRule(destination) {
 		return fmt.Errorf("%w: %s", errPanelRuleRejected, destination)
 	}
@@ -121,6 +127,7 @@ func (c *panelRuleUDPConn) WriteTo(b []byte, addr string) (int, error) {
 // and rejects any domain whose resolved IPv4 or IPv6 address falls into private,
 // loopback, link-local, or cloud-metadata space before any socket is opened.
 type safeResolvedPluggableOutbound struct {
+	tag      string
 	next     outbounds.PluggableOutbound
 	resolver func(outbounds.PluggableOutbound) outbounds.PluggableOutbound
 }
@@ -133,20 +140,38 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 	if reason, reject := limiter.CheckSafetyDestination(network, hostPort); reject {
 		return safetyRuleRejection(reason, hostPort)
 	}
+	var panelLimiter *limiter.Limiter
+	if s.tag != "" {
+		if l, err := limiter.GetLimiter(s.tag); err == nil {
+			panelLimiter = l
+		}
+	}
 	if info := reqAddr.ResolveInfo; info != nil {
 		v4BadReason, v4Bad := limiter.CheckResolvedIP(info.IPv4)
 		v6BadReason, v6Bad := limiter.CheckResolvedIP(info.IPv6)
-		hasSafeV4 := len(info.IPv4) > 0 && !v4Bad
-		hasSafeV6 := len(info.IPv6) > 0 && !v6Bad
-		if v4Bad {
+		v4PanelBad := !v4Bad && panelLimiter != nil && panelLimiter.CheckResolvedIPRule(info.IPv4)
+		v6PanelBad := !v6Bad && panelLimiter != nil && panelLimiter.CheckResolvedIPRule(info.IPv6)
+		v4Rejected := v4Bad || v4PanelBad
+		v6Rejected := v6Bad || v6PanelBad
+		hasSafeV4 := len(info.IPv4) > 0 && !v4Rejected
+		hasSafeV6 := len(info.IPv6) > 0 && !v6Rejected
+		if v4Rejected {
 			if !hasSafeV6 {
-				return safetyRuleRejection(v4BadReason, net.JoinHostPort(info.IPv4.String(), strconv.Itoa(int(reqAddr.Port))))
+				target := net.JoinHostPort(info.IPv4.String(), strconv.Itoa(int(reqAddr.Port)))
+				if v4Bad {
+					return safetyRuleRejection(v4BadReason, target)
+				}
+				return fmt.Errorf("%w: %s", errPanelRuleRejected, target)
 			}
 			info.IPv4 = nil
 		}
-		if v6Bad {
+		if v6Rejected {
 			if !hasSafeV4 {
-				return safetyRuleRejection(v6BadReason, net.JoinHostPort(info.IPv6.String(), strconv.Itoa(int(reqAddr.Port))))
+				target := net.JoinHostPort(info.IPv6.String(), strconv.Itoa(int(reqAddr.Port)))
+				if v6Bad {
+					return safetyRuleRejection(v6BadReason, target)
+				}
+				return fmt.Errorf("%w: %s", errPanelRuleRejected, target)
 			}
 			info.IPv6 = nil
 		}

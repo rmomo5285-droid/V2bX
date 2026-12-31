@@ -345,12 +345,12 @@ func TestApplyUserUpdateStagesNewUserBeforeCorePublication(t *testing.T) {
 		Options:  options,
 	}
 
-	deleted, added, err := controller.applyUserUpdate(newUsers)
+	deleted, added, modified, err := controller.applyUserUpdate(newUsers)
 	if err != nil {
 		t.Fatalf("apply user update: %v", err)
 	}
-	if len(deleted) != 0 || len(added) != 1 || added[0].Uuid != "new-user" {
-		t.Fatalf("unexpected diff: deleted=%#v added=%#v", deleted, added)
+	if len(deleted) != 0 || len(added) != 1 || len(modified) != 0 || added[0].Uuid != "new-user" {
+		t.Fatalf("unexpected diff: deleted=%#v added=%#v modified=%#v", deleted, added, modified)
 	}
 	if uid, ok := l.UIDForUUID("new-user"); !ok || uid != 2 {
 		t.Fatalf("new user missing after commit: uid=%d ok=%v", uid, ok)
@@ -380,7 +380,7 @@ func TestApplyUserUpdateRollsBackStagedUserWhenCoreFails(t *testing.T) {
 		Options:  options,
 	}
 
-	_, _, err := controller.applyUserUpdate(newUsers)
+	_, _, _, err := controller.applyUserUpdate(newUsers)
 	if err == nil || !strings.Contains(err.Error(), "add users") {
 		t.Fatalf("apply error = %v, want AddUsers failure", err)
 	}
@@ -453,5 +453,125 @@ func TestPeriodicCertificateRenewalTracksTLSMode(t *testing.T) {
 	controller.syncRenewCertTask(&panel.NodeInfo{Security: panel.None})
 	if controller.renewCertPeriodic != nil {
 		t.Fatal("renewal task remained active after TLS was disabled")
+	}
+}
+
+func TestReloadNodeHotReloadsRulesWithoutDisconnect(t *testing.T) {
+	limiter.Init()
+	const tag = "reload-hot-rules"
+	users := []panel.UserInfo{{Id: 1, Uuid: "user-a", SpeedLimit: 10, DeviceLimit: 2}}
+	oldNode := &panel.NodeInfo{
+		Id:                     1,
+		Type:                   "hysteria2",
+		DeviceOnlineMinTraffic: 100,
+		Rules:                  panel.Rules{Regexp: []string{`^old\.example$`}},
+	}
+	newNode := &panel.NodeInfo{
+		Id:                     1,
+		Type:                   "hysteria2",
+		DeviceOnlineMinTraffic: 250,
+		Rules: panel.Rules{
+			Regexp:  []string{`^new\.example$`},
+			Ports:   []panel.PortRule{{Network: "tcp", Start: 25, End: 25}},
+			IPCIDRs: []string{"203.0.113.0/24"},
+		},
+	}
+	options := &conf.Options{CertConfig: conf.NewCertConfig()}
+	core := &reloadTestCore{node: oldNode, users: append([]panel.UserInfo(nil), users...)}
+	l := limiter.AddLimiter(tag, &options.LimitConfig, users, nil)
+	t.Cleanup(func() { limiter.DeleteLimiter(tag) })
+	if err := l.UpdateRule(&oldNode.Rules); err != nil {
+		t.Fatalf("init rules: %v", err)
+	}
+	controller := &Controller{
+		server:   core,
+		tag:      tag,
+		limiter:  l,
+		userList: append([]panel.UserInfo(nil), users...),
+		info:     oldNode,
+		Options:  options,
+	}
+	if err := controller.reloadNode(newNode, nil, nil); err != nil {
+		t.Fatalf("hot rule reload failed: %v", err)
+	}
+	if core.deleteCalls != 0 {
+		t.Fatalf("expected zero core deletions, got %d", core.deleteCalls)
+	}
+	if !l.CheckDomainRule("new.example") || l.CheckDomainRule("old.example") {
+		t.Fatal("domain rules not hot-reloaded")
+	}
+	if !l.CheckPortRule("tcp", 25) || l.CheckPortRule("udp", 25) {
+		t.Fatal("port rule not hot-reloaded")
+	}
+	if !l.CheckIPRule("203.0.113.5") {
+		t.Fatal("ip cidr rule not hot-reloaded")
+	}
+	if l.OnlineMinTraffic != 250*1000 {
+		t.Fatalf("OnlineMinTraffic = %d, want 250000", l.OnlineMinTraffic)
+	}
+}
+
+func TestApplyUserUpdateModifiesLimitsWithoutTouchingCore(t *testing.T) {
+	limiter.Init()
+	const tag = "modify-without-core"
+	oldUsers := []panel.UserInfo{{Id: 1, Uuid: "user-a", SpeedLimit: 10, DeviceLimit: 2}}
+	newUsers := []panel.UserInfo{{Id: 1, Uuid: "user-a", SpeedLimit: 2, DeviceLimit: 4}}
+	nodeInfo := &panel.NodeInfo{Id: 1, Type: "hysteria2"}
+	options := &conf.Options{CertConfig: conf.NewCertConfig()}
+	l := limiter.AddLimiter(tag, &options.LimitConfig, oldUsers, nil)
+	t.Cleanup(func() { limiter.DeleteLimiter(tag) })
+	bucket, reject := l.CheckLimit(tag+"|user-a", "203.0.113.1", true, false)
+	if reject || bucket == nil {
+		t.Fatalf("expected initial bucket, got bucket=%v reject=%v", bucket, reject)
+	}
+	addCalls := 0
+	core := &reloadTestCore{
+		node:  nodeInfo,
+		users: append([]panel.UserInfo(nil), oldUsers...),
+		beforeAddUsers: func(*vCore.AddUsersParams) {
+			addCalls++
+		},
+	}
+	controller := &Controller{
+		server:   core,
+		tag:      tag,
+		limiter:  l,
+		userList: append([]panel.UserInfo(nil), oldUsers...),
+		info:     nodeInfo,
+		Options:  options,
+	}
+	deleted, added, modified, err := controller.applyUserUpdate(newUsers)
+	if err != nil {
+		t.Fatalf("applyUserUpdate: %v", err)
+	}
+	if len(deleted) != 0 || len(added) != 0 || len(modified) != 1 {
+		t.Fatalf("unexpected diff: deleted=%d added=%d modified=%d", len(deleted), len(added), len(modified))
+	}
+	if addCalls != 0 {
+		t.Fatalf("expected zero core AddUsers calls on limit modification, got %d", addCalls)
+	}
+	if got := bucket.Rate(); got < 249999 || got > 250001 {
+		t.Fatalf("live bucket rate = %f, want 250000", got)
+	}
+}
+
+func TestAPIBackoffProgressionAndReset(t *testing.T) {
+	var b apiBackoff
+	if b.shouldSkip() {
+		t.Fatal("fresh backoff should not skip")
+	}
+	b.onFailure() // skip 1
+	if !b.shouldSkip() || b.shouldSkip() {
+		t.Fatal("expected exactly 1 skip after first failure")
+	}
+	b.onFailure() // skip 2
+	b.onFailure() // skip 4
+	if !b.shouldSkip() || !b.shouldSkip() || !b.shouldSkip() || !b.shouldSkip() || b.shouldSkip() {
+		t.Fatal("expected exactly 4 skips after third failure")
+	}
+	b.onFailure() // skip 1
+	b.onSuccess()
+	if b.shouldSkip() {
+		t.Fatal("expected backoff to reset immediately after success")
 	}
 }

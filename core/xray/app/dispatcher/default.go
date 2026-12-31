@@ -645,6 +645,32 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 					return
 				}
 			}
+			if l.CheckPortRule(network, uint16(destination.Port)) {
+				recordReject("panel_port")
+				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "panel_port"); shouldLog {
+					errors.LogError(ctx, fmt.Sprintf(
+						"Panel port rule rejected user %s target %s: reason=panel_port suppressed=%d",
+						l.UserLabel(userEmail),
+						destinationKey,
+						suppressed))
+				}
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
+			if l.CheckIPRule(destStr) || (origDestIP != "" && l.CheckIPRule(origDestIP)) {
+				recordReject("panel_ip")
+				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "panel_ip"); shouldLog {
+					errors.LogError(ctx, fmt.Sprintf(
+						"Panel IP rule rejected user %s target %s: reason=panel_ip suppressed=%d",
+						l.UserLabel(userEmail),
+						destinationKey,
+						suppressed))
+				}
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
 			if l.CheckDomainRule(destStr) {
 				recordReject("panel_domain")
 				if shouldLog, suppressed := l.ShouldLogRejection(userEmail, "panel_domain"); shouldLog {

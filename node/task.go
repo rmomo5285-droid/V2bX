@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/InazumaV/V2bX/api/panel"
@@ -57,9 +58,14 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	if closed {
 		return nil
 	}
+	if c.pullBackoff.shouldSkip() {
+		log.WithField("tag", c.tag).Debug("Skip node monitor poll due to API backoff")
+		return nil
+	}
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo()
 	if err != nil {
+		c.pullBackoff.onFailure()
 		log.WithFields(log.Fields{
 			"tag": c.tag,
 			"err": err,
@@ -69,6 +75,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 	// get user info
 	newU, err := c.apiClient.GetUserList()
 	if err != nil {
+		c.pullBackoff.onFailure()
 		if newN != nil {
 			c.apiClient.InvalidateNodeCache()
 		}
@@ -78,6 +85,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}).Error("Get user list failed")
 		return nil
 	}
+	c.pullBackoff.onSuccess()
 	// get user alive
 	newA, err := c.apiClient.GetUserAlive()
 	if err != nil {
@@ -112,7 +120,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}
 		return nil
 	}
-	deleted, added, err := c.applyUserUpdate(newU)
+	deleted, added, modified, err := c.applyUserUpdate(newU)
 	if err != nil {
 		c.apiClient.InvalidateUserCache()
 		log.WithFields(log.Fields{
@@ -121,9 +129,9 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		}).Error("Update users failed")
 		return nil
 	}
-	if len(added)+len(deleted) != 0 {
+	if len(added)+len(deleted)+len(modified) != 0 {
 		log.WithField("tag", c.tag).
-			Infof("%d user deleted, %d user added", len(deleted), len(added))
+			Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))
 	}
 	if newA != nil {
 		c.limiter.SetAliveList(newA)
@@ -150,6 +158,29 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, new
 		return fmt.Errorf("validate new rules: %w", err)
 	}
 
+	if !c.needsCoreNodeReload(oldInfo, newN) {
+		c.limiter.RestoreRules(newRules)
+		c.limiter.OnlineMinTraffic = c.effectiveDeviceOnlineMinTraffic(newN) * 1000
+		c.info = newN
+		if err := c.syncReloadTasks(newN); err != nil {
+			log.WithFields(log.Fields{
+				"tag": c.tag,
+				"err": err,
+			}).Error("Update periodic tasks failed")
+		}
+		if newU != nil {
+			if _, _, _, err := c.applyUserUpdate(newU); err != nil {
+				return fmt.Errorf("apply user update during hot rule reload: %w", err)
+			}
+		}
+		if newA != nil {
+			c.limiter.SetAliveList(newA)
+			c.aliveMap = cloneAliveMap(newA)
+		}
+		log.WithField("tag", c.tag).Info("Node rules/intervals hot-reloaded without disconnecting users")
+		return nil
+	}
+
 	log.WithField("tag", c.tag).Info("Node changed, reload")
 	if err := safeCoreCall("delete current node", c.retireNode); err != nil {
 		return c.rollbackNodeReload(
@@ -174,8 +205,9 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, new
 	}
 
 	c.limiter.RestoreRules(newRules)
+	effectiveOpts := c.effectiveNodeOptions(newN)
 	if err := safeCoreCall("add replacement node", func() error {
-		return c.server.AddNode(c.tag, newN, c.Options)
+		return c.server.AddNode(c.tag, newN, effectiveOpts)
 	}); err != nil {
 		return c.rollbackNodeReload(
 			oldInfo,
@@ -185,7 +217,7 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, new
 			fmt.Errorf("add replacement node: %w", err),
 		)
 	}
-	deleted, added := compareUserList(oldUsers, newU)
+	deleted, added, modified := compareUserList(oldUsers, newU)
 	staged := c.limiter.StageNewUsers(c.tag, added)
 	if err := safeCoreCall("add replacement users", func() error {
 		_, err := c.server.AddUsers(&vCore.AddUsersParams{
@@ -208,6 +240,10 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, new
 	if len(deleted) > 0 || len(added) > 0 {
 		c.limiter.UpdateUser(c.tag, added, deleted)
 	}
+	if len(modified) > 0 {
+		c.limiter.UpdateUserLimits(c.tag, modified)
+	}
+	c.limiter.OnlineMinTraffic = c.effectiveDeviceOnlineMinTraffic(newN) * 1000
 	if newA != nil {
 		c.limiter.SetAliveList(newA)
 		c.aliveMap = cloneAliveMap(newA)
@@ -226,11 +262,39 @@ func (c *Controller) reloadNode(newN *panel.NodeInfo, newU []panel.UserInfo, new
 	return nil
 }
 
-func (c *Controller) applyUserUpdate(newUsers []panel.UserInfo) (deleted, added []panel.UserInfo, err error) {
-	deleted, added = compareUserList(c.userList, newUsers)
-	if len(deleted) == 0 && len(added) == 0 {
+func (c *Controller) needsCoreNodeReload(oldInfo, newInfo *panel.NodeInfo) bool {
+	if oldInfo == nil || newInfo == nil {
+		return true
+	}
+	if oldInfo.Id != newInfo.Id ||
+		oldInfo.Type != newInfo.Type ||
+		oldInfo.Security != newInfo.Security ||
+		c.effectiveReportMinTraffic(oldInfo) != c.effectiveReportMinTraffic(newInfo) {
+		return true
+	}
+	if !reflect.DeepEqual(oldInfo.RawDNS, newInfo.RawDNS) {
+		return true
+	}
+	if !reflect.DeepEqual(oldInfo.VAllss, newInfo.VAllss) ||
+		!reflect.DeepEqual(oldInfo.Shadowsocks, newInfo.Shadowsocks) ||
+		!reflect.DeepEqual(oldInfo.Trojan, newInfo.Trojan) ||
+		!reflect.DeepEqual(oldInfo.Tuic, newInfo.Tuic) ||
+		!reflect.DeepEqual(oldInfo.AnyTls, newInfo.AnyTls) ||
+		!reflect.DeepEqual(oldInfo.Hysteria, newInfo.Hysteria) ||
+		!reflect.DeepEqual(oldInfo.Hysteria2, newInfo.Hysteria2) {
+		return true
+	}
+	if !reflect.DeepEqual(oldInfo.Common, newInfo.Common) {
+		return true
+	}
+	return false
+}
+
+func (c *Controller) applyUserUpdate(newUsers []panel.UserInfo) (deleted, added, modified []panel.UserInfo, err error) {
+	deleted, added, modified = compareUserList(c.userList, newUsers)
+	if len(deleted) == 0 && len(added) == 0 && len(modified) == 0 {
 		c.userList = append([]panel.UserInfo(nil), newUsers...)
-		return deleted, added, nil
+		return deleted, added, modified, nil
 	}
 
 	staged := c.limiter.StageNewUsers(c.tag, added)
@@ -252,7 +316,7 @@ func (c *Controller) applyUserUpdate(newUsers []panel.UserInfo) (deleted, added 
 		}); err != nil {
 			restoreErr := restoreCoreUsers(c.server, c.tag, c.info, deleted)
 			rollbackStaged()
-			return deleted, added, errors.Join(
+			return deleted, added, modified, errors.Join(
 				fmt.Errorf("delete users: %w", err),
 				restoreErr,
 			)
@@ -273,7 +337,7 @@ func (c *Controller) applyUserUpdate(newUsers []panel.UserInfo) (deleted, added 
 			})
 			restoreErr := restoreCoreUsers(c.server, c.tag, c.info, deleted)
 			rollbackStaged()
-			return deleted, added, errors.Join(
+			return deleted, added, modified, errors.Join(
 				fmt.Errorf("add users: %w", err),
 				wrapOptionalError("remove partially added users", cleanupErr),
 				restoreErr,
@@ -282,13 +346,16 @@ func (c *Controller) applyUserUpdate(newUsers []panel.UserInfo) (deleted, added 
 	}
 
 	c.limiter.UpdateUser(c.tag, added, deleted)
+	if len(modified) > 0 {
+		c.limiter.UpdateUserLimits(c.tag, modified)
+	}
 	if c.LimitConfig.EnableDynamicSpeedLimit {
 		for i := range deleted {
 			delete(c.traffic, deleted[i].Uuid)
 		}
 	}
 	c.userList = append([]panel.UserInfo(nil), newUsers...)
-	return deleted, added, nil
+	return deleted, added, modified, nil
 }
 
 func restoreCoreUsers(server vCore.Core, tag string, info *panel.NodeInfo, users []panel.UserInfo) error {
@@ -450,7 +517,9 @@ func (c *Controller) SpeedChecker() error {
 			err := c.limiter.UpdateDynamicSpeedLimit(c.tag, u,
 				c.LimitConfig.DynamicSpeedLimitConfig.SpeedLimit,
 				time.Now().Add(time.Duration(c.LimitConfig.DynamicSpeedLimitConfig.ExpireTime)*time.Minute))
-			log.WithField("err", err).Error("Update dynamic speed limit failed")
+			if err != nil {
+				log.WithField("err", err).Error("Update dynamic speed limit failed")
+			}
 			delete(c.traffic, u)
 		}
 	}

@@ -16,9 +16,12 @@ var (
 		Use:   "update",
 		Short: "Update V2bX version",
 		Run: func(_ *cobra.Command, _ []string) {
-			exec.RunCommandStd("bash",
-				"<(curl -Ls https://raw.githubusercontents.com/InazumaV/V2bX-script/master/install.sh)",
-				targetVersion)
+			fmt.Println(Warn("当前为定制安全版 V2bX，已禁用直接拉取上游 InazumaV/V2bX-script 覆盖升级。"))
+			if targetVersion != "" {
+				fmt.Printf("请使用本仓库发布页的 update-security.sh（带 SHA-256 校验和自动回滚）升级到目标版本 %s。\n", targetVersion)
+			} else {
+				fmt.Println("请使用本仓库发布页的 update-security.sh（带 SHA-256 校验和自动回滚）执行升级。")
+			}
 		},
 		Args: cobra.NoArgs,
 	}

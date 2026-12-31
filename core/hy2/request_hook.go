@@ -113,6 +113,7 @@ func (h *policyRequestHook) Check(isUDP bool, reqAddr string) bool {
 	// Always run the TCP hook so device and account policies can reject this
 	// stream synchronously, even when sniffing and abuse detection are disabled.
 	return !isUDP || limit.AbuseGuardEnabled() || len(limit.ProtocolRulesSnapshot()) > 0 ||
+		limit.HasPortRules() || limit.HasIPRules() ||
 		limit.HasDomainRules() && h.autoSniff.Check(isUDP, reqAddr)
 }
 
@@ -236,7 +237,35 @@ func (h *policyRequestHook) runTCPDelegate(stream server.HyStream, reqAddr *stri
 }
 
 func (h *policyRequestHook) enforcePanelRules(limit *limiter.Limiter, user, network, reqAddr string, firstPayload []byte) (string, error) {
+	if port, reject := limit.CheckPortTarget(network, reqAddr); reject {
+		if user != "" {
+			taguuid := format.UserTag(h.tag, user)
+			if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "panel_port"); shouldLog {
+				h.logger.Warn("panel port rule rejected request",
+					zap.String("tag", h.tag),
+					hy2UserLogField(h.tag, user),
+					zap.String("network", network),
+					zap.Uint16("port", port),
+					zap.Int("suppressed", suppressed))
+			}
+		}
+		return "panel_port", fmt.Errorf("%w: %s/%d", errPanelRuleRejected, network, port)
+	}
 	target := destinationHost(reqAddr)
+	if limit.CheckIPRule(target) {
+		if user != "" {
+			taguuid := format.UserTag(h.tag, user)
+			if shouldLog, suppressed := limit.ShouldLogRejection(taguuid, "panel_ip"); shouldLog {
+				h.logger.Warn("panel ip rule rejected request",
+					zap.String("tag", h.tag),
+					hy2UserLogField(h.tag, user),
+					zap.String("network", network),
+					zap.String("target", target),
+					zap.Int("suppressed", suppressed))
+			}
+		}
+		return "panel_ip", fmt.Errorf("%w: %s", errPanelRuleRejected, target)
+	}
 	if limit.CheckDomainRule(target) {
 		if user != "" {
 			taguuid := format.UserTag(h.tag, user)

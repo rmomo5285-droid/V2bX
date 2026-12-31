@@ -2,12 +2,16 @@ package cmd
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/InazumaV/V2bX/common/accesslog"
 	"github.com/InazumaV/V2bX/common/telemetry"
@@ -67,6 +71,16 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			log.SetOutput(f)
 			defer func() { log.SetOutput(os.Stderr); _ = f.Close() }()
 		}
+	}
+	if c.PprofPort > 0 && c.PprofPort <= 65535 {
+		pprofServer := startLocalPprofServer(c.PprofPort)
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = pprofServer.Shutdown(shutdownCtx)
+		}()
+	} else if c.PprofPort != 0 {
+		log.WithField("port", c.PprofPort).Warn("Ignoring invalid PprofPort (must be 1..65535)")
 	}
 	limiter.Init()
 	statusPath := filepath.Join(filepath.Dir(config), "accesslog.status.json")
@@ -177,4 +191,25 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		defer signal.Stop(osSignals)
 		<-osSignals
 	}
+}
+
+func startLocalPprofServer(port int) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{
+		Addr:              fmt.Sprintf("127.0.0.1:%d", port),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Infof("Starting local pprof server on %s", srv.Addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.WithError(err).Warn("pprof server failed")
+		}
+	}()
+	return srv
 }

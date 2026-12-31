@@ -32,7 +32,13 @@ func (p *udpPacketPolicy) checkTarget(destination M.Socksaddr, domain, protocol 
 	if reason, reject := limiter.CheckSafetyDestination("udp", destination.String()); reject {
 		return "safety:" + reason
 	}
+	if p.limit.CheckPortRule("udp", destination.Port) {
+		return "panel_port"
+	}
 	host := destination.AddrString()
+	if p.limit.CheckIPRule(host) {
+		return "panel_ip"
+	}
 	if p.limit.CheckDomainRule(host) {
 		return "panel_domain"
 	}

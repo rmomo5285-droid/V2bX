@@ -98,6 +98,36 @@ func TestDynamicSpeedLimitUpdatesAreAtomicAndReplaceBuckets(t *testing.T) {
 	assertRate(1250000)
 }
 
+func TestUpdateUserLimitsUpdatesDynamicBucketInPlace(t *testing.T) {
+	const tag = "live-dynamic-bucket"
+	Init()
+	l := AddLimiter(tag, &conf.LimitConfig{}, []panel.UserInfo{{
+		Id:          1,
+		Uuid:        "user",
+		SpeedLimit:  10,
+		DeviceLimit: 2,
+	}}, nil)
+	t.Cleanup(func() { DeleteLimiter(tag) })
+
+	bucket, reject := l.CheckLimit("live-dynamic-bucket|user", "203.0.113.9", true, false)
+	if reject || bucket == nil {
+		t.Fatalf("CheckLimit returned bucket=%v reject=%v", bucket, reject)
+	}
+	if got := bucket.Rate(); math.Abs(got-1250000) > 0.5 {
+		t.Fatalf("initial rate = %f, want 1250000", got)
+	}
+
+	l.UpdateUserLimits(tag, []panel.UserInfo{{Id: 1, Uuid: "user", SpeedLimit: 2, DeviceLimit: 5}})
+	if got := bucket.Rate(); math.Abs(got-250000) > 0.5 {
+		t.Fatalf("updated in-place rate = %f, want 250000", got)
+	}
+
+	l.UpdateUserLimits(tag, []panel.UserInfo{{Id: 1, Uuid: "user", SpeedLimit: 0, DeviceLimit: 5}})
+	if got := bucket.Rate(); got != 0 {
+		t.Fatalf("unlimited in-place rate = %f, want 0", got)
+	}
+}
+
 func TestExpiredDynamicOnlyLimitDoesNotDeleteAuthorizedUser(t *testing.T) {
 	const tag = "dynamic-only"
 	Init()

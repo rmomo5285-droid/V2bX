@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -12,8 +13,8 @@ import (
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/format"
+	"github.com/InazumaV/V2bX/common/rate"
 	"github.com/InazumaV/V2bX/conf"
-	"github.com/juju/ratelimit"
 )
 
 var limitLock sync.RWMutex
@@ -38,12 +39,14 @@ type Limiter struct {
 	audit            *rejectionAudit
 	DomainRules      []*regexp.Regexp
 	ProtocolRules    []string
+	PortRules        []panel.PortRule
+	IPRules          []netip.Prefix
 	SpeedLimit       int
 	UserOnlineIP     *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
 	OldUserOnline    *sync.Map      // Key: Ip, value: Uid
 	UUIDtoUID        map[string]int // Key: UUID, value: Uid
 	UserLimitInfo    *sync.Map      // Key: TagUUID value: UserLimitInfo
-	SpeedLimiter     *sync.Map      // key: TagUUID, value: *ratelimit.Bucket
+	SpeedLimiter     *sync.Map      // key: TagUUID, value: *rate.DynamicBucket
 	AliveList        map[int]int    // Key: Uid, value: alive_ip
 }
 
@@ -162,16 +165,41 @@ func (l *Limiter) addUserLocked(tag string, user panel.UserInfo) {
 	if value, ok := l.UserLimitInfo.Load(taguuid); ok && value.(*UserLimitInfo).UID == user.Id {
 		info := value.(*UserLimitInfo)
 		info.mu.Lock()
-		if info.SpeedLimit != user.SpeedLimit {
-			l.SpeedLimiter.Delete(taguuid)
-		}
+		speedChanged := info.SpeedLimit != user.SpeedLimit
 		info.SpeedLimit = user.SpeedLimit
 		info.DeviceLimit = user.DeviceLimit
+		effective := int64(determineSpeedLimit(l.SpeedLimit, determineSpeedLimit(info.SpeedLimit, info.DynamicSpeedLimit))) * 1000000 / 8
 		info.mu.Unlock()
+		if speedChanged {
+			l.updateUserBucketLocked(taguuid, effective)
+		}
 		return
 	}
 	l.UserLimitInfo.Store(taguuid, newUserLimitInfo(user))
 	l.UUIDtoUID[user.Uuid] = user.Id
+}
+
+// UpdateUserLimits updates speed and device limits for existing users in-place
+// without tearing down active connections or modifying core inbound users.
+func (l *Limiter) UpdateUserLimits(tag string, modified []panel.UserInfo) {
+	if len(modified) == 0 {
+		return
+	}
+	l.userStateMu.Lock()
+	defer l.userStateMu.Unlock()
+	for i := range modified {
+		l.addUserLocked(tag, modified[i])
+	}
+}
+
+func (l *Limiter) updateUserBucketLocked(taguuid string, limitBytesPerSec int64) {
+	if value, ok := l.SpeedLimiter.Load(taguuid); ok {
+		bucket := value.(*rate.DynamicBucket)
+		bucket.Update(limitBytesPerSec)
+		if limitBytesPerSec <= 0 {
+			l.SpeedLimiter.Delete(taguuid)
+		}
+	}
 }
 
 func (l *Limiter) removeUserLocked(tag string, user panel.UserInfo) {
@@ -203,6 +231,8 @@ func (l *Limiter) removeUserLocked(tag string, user panel.UserInfo) {
 type RuleSnapshot struct {
 	domainRules   []*regexp.Regexp
 	protocolRules []string
+	portRules     []panel.PortRule
+	ipRules       []netip.Prefix
 }
 
 func CompileRuleSnapshot(rule *panel.Rules) (RuleSnapshot, error) {
@@ -217,9 +247,19 @@ func CompileRuleSnapshot(rule *panel.Rules) (RuleSnapshot, error) {
 		}
 		compiled[i] = pattern
 	}
+	ports, err := compilePortRules(rule.Ports)
+	if err != nil {
+		return RuleSnapshot{}, err
+	}
+	ipRules, err := compileIPRules(rule.IPCIDRs)
+	if err != nil {
+		return RuleSnapshot{}, err
+	}
 	return RuleSnapshot{
 		domainRules:   compiled,
 		protocolRules: append([]string(nil), rule.Protocol...),
+		portRules:     ports,
+		ipRules:       ipRules,
 	}, nil
 }
 
@@ -229,6 +269,8 @@ func (l *Limiter) SnapshotRules() RuleSnapshot {
 	return RuleSnapshot{
 		domainRules:   append([]*regexp.Regexp(nil), l.DomainRules...),
 		protocolRules: append([]string(nil), l.ProtocolRules...),
+		portRules:     append([]panel.PortRule(nil), l.PortRules...),
+		ipRules:       append([]netip.Prefix(nil), l.IPRules...),
 	}
 }
 
@@ -236,6 +278,8 @@ func (l *Limiter) RestoreRules(snapshot RuleSnapshot) {
 	l.ruleMu.Lock()
 	l.DomainRules = append([]*regexp.Regexp(nil), snapshot.domainRules...)
 	l.ProtocolRules = append([]string(nil), snapshot.protocolRules...)
+	l.PortRules = append([]panel.PortRule(nil), snapshot.portRules...)
+	l.IPRules = append([]netip.Prefix(nil), snapshot.ipRules...)
 	l.ruleMu.Unlock()
 }
 
@@ -340,15 +384,16 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 		info.mu.Lock()
 		info.DynamicSpeedLimit = limit
 		info.ExpireTime = expire.Unix()
-		l.SpeedLimiter.Delete(taguuid)
+		effective := int64(determineSpeedLimit(l.SpeedLimit, determineSpeedLimit(info.SpeedLimit, info.DynamicSpeedLimit))) * 1000000 / 8
 		info.mu.Unlock()
+		l.updateUserBucketLocked(taguuid, effective)
 	} else {
 		return errors.New("not found")
 	}
 	return nil
 }
 
-func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
+func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *rate.DynamicBucket, Reject bool) {
 	l.userStateMu.RLock()
 	defer l.userStateMu.RUnlock()
 	// check if ipv4 mapped ipv6
@@ -362,20 +407,26 @@ func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool
 	u := v.(*UserLimitInfo)
 	u.mu.Lock()
 	uid, deviceLimit := u.UID, u.DeviceLimit
+	expiredDynamic := false
 	if u.ExpireTime != 0 && u.ExpireTime < time.Now().Unix() {
 		u.DynamicSpeedLimit = 0
 		u.ExpireTime = 0
-		l.SpeedLimiter.Delete(taguuid)
+		expiredDynamic = true
 	}
 	userLimit := determineSpeedLimit(u.SpeedLimit, u.DynamicSpeedLimit)
 	limit := int64(determineSpeedLimit(l.SpeedLimit, userLimit)) * 1000000 / 8
 	if limit > 0 {
 		if value, ok := l.SpeedLimiter.Load(taguuid); ok {
-			Bucket = value.(*ratelimit.Bucket)
+			Bucket = value.(*rate.DynamicBucket)
+			if expiredDynamic {
+				Bucket.Update(limit)
+			}
 		} else {
-			Bucket = ratelimit.NewBucketWithQuantum(time.Second, limit, limit)
+			Bucket = rate.NewDynamicBucket(limit)
 			l.SpeedLimiter.Store(taguuid, Bucket)
 		}
+	} else {
+		l.updateUserBucketLocked(taguuid, 0)
 	}
 	u.mu.Unlock()
 	if noSSUDP {

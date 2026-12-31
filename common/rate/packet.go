@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/juju/ratelimit"
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -18,7 +17,7 @@ import (
 // packet readers and writers cannot unwrap around the limiter.
 type PacketConnRateLimiter struct {
 	N.PacketConn
-	limiter *ratelimit.Bucket
+	limiter *DynamicBucket
 	done    chan struct{}
 	once    sync.Once
 	check   func(*buf.Buffer, M.Socksaddr) error
@@ -27,7 +26,7 @@ type PacketConnRateLimiter struct {
 	writeDeadline pipe.Deadline
 }
 
-func NewPacketConnRateLimiter(conn N.PacketConn, bucket *ratelimit.Bucket, check func(*buf.Buffer, M.Socksaddr) error) *PacketConnRateLimiter {
+func NewPacketConnRateLimiter(conn N.PacketConn, bucket *DynamicBucket, check func(*buf.Buffer, M.Socksaddr) error) *PacketConnRateLimiter {
 	return &PacketConnRateLimiter{
 		PacketConn:    conn,
 		limiter:       bucket,

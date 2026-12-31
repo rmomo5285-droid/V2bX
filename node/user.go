@@ -29,14 +29,20 @@ func (c *Controller) reportUserTrafficTask() error {
 	c.replayUnacknowledgedTraffic()
 	c.collectUserTraffic()
 	if len(c.pendingTraffic) > 0 {
+		if c.pushBackoff.shouldSkip() {
+			log.WithField("tag", c.tag).Debug("Skip traffic report due to API backoff")
+			return nil
+		}
 		batch := make([]panel.UserTraffic, 0, len(c.pendingTraffic))
 		for _, traffic := range c.pendingTraffic {
 			batch = append(batch, traffic)
 		}
 		err := c.apiClient.ReportUserTraffic(batch)
 		if err != nil {
+			c.pushBackoff.onFailure()
 			log.WithError(err).WithField("tag", c.tag).Info("Report user traffic failed")
 		} else {
+			c.pushBackoff.onSuccess()
 			c.pendingTraffic = nil
 			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(batch))
 		}
@@ -354,38 +360,32 @@ func (c *Controller) reportOnlineUsersTask() error {
 	return nil
 }
 
-func compareUserList(old, new []panel.UserInfo) (deleted, added []panel.UserInfo) {
-	type userKey struct {
-		id          int
-		uuid        string
-		speedLimit  int
-		deviceLimit int
+func compareUserList(old, new []panel.UserInfo) (deleted, added, modified []panel.UserInfo) {
+	type identityKey struct {
+		id   int
+		uuid string
 	}
-	keyFor := func(user panel.UserInfo) userKey {
-		return userKey{
-			id:          user.Id,
-			uuid:        user.Uuid,
-			speedLimit:  user.SpeedLimit,
-			deviceLimit: user.DeviceLimit,
-		}
-	}
-	oldMap := make(map[userKey]int)
-	for i, user := range old {
-		oldMap[keyFor(user)] = i
+	oldMap := make(map[identityKey]panel.UserInfo, len(old))
+	for _, user := range old {
+		oldMap[identityKey{id: user.Id, uuid: user.Uuid}] = user
 	}
 
 	for _, user := range new {
-		key := keyFor(user)
-		if _, exists := oldMap[key]; !exists {
+		key := identityKey{id: user.Id, uuid: user.Uuid}
+		prev, exists := oldMap[key]
+		if !exists {
 			added = append(added, user)
-		} else {
-			delete(oldMap, key)
+			continue
 		}
+		if prev.SpeedLimit != user.SpeedLimit || prev.DeviceLimit != user.DeviceLimit {
+			modified = append(modified, user)
+		}
+		delete(oldMap, key)
 	}
 
-	for _, index := range oldMap {
-		deleted = append(deleted, old[index])
+	for _, prev := range oldMap {
+		deleted = append(deleted, prev)
 	}
 
-	return deleted, added
+	return deleted, added, modified
 }

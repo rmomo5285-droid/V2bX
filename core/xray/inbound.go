@@ -3,13 +3,13 @@ package xray
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
-
-	"encoding/json"
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/conf"
@@ -65,36 +65,43 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 	// Set SniffingConfig
 	sniffingConfig := &coreConf.SniffingConfig{
 		Enabled:      true,
-		DestOverride: coreConf.StringList{"http", "tls"},
+		DestOverride: coreConf.StringList{"http", "tls", "quic"},
 	}
 	if option.XrayOptions.DisableSniffing {
 		sniffingConfig.Enabled = false
 	}
 	in.SniffingConfig = sniffingConfig
+	acceptProxyProtocol := option.XrayOptions.EnableProxyProtocol || panelAcceptProxyProtocol(nodeInfo)
 	switch network {
 	case "tcp":
 		if in.StreamSetting.TCPSettings != nil {
-			in.StreamSetting.TCPSettings.AcceptProxyProtocol = option.XrayOptions.EnableProxyProtocol
+			in.StreamSetting.TCPSettings.AcceptProxyProtocol = acceptProxyProtocol
 		} else {
 			tcpSetting := &coreConf.TCPConfig{
-				AcceptProxyProtocol: option.XrayOptions.EnableProxyProtocol,
+				AcceptProxyProtocol: acceptProxyProtocol,
 			} //Enable proxy protocol
 			in.StreamSetting.TCPSettings = tcpSetting
 		}
 	case "ws":
 		if in.StreamSetting.WSSettings != nil {
-			in.StreamSetting.WSSettings.AcceptProxyProtocol = option.XrayOptions.EnableProxyProtocol
+			in.StreamSetting.WSSettings.AcceptProxyProtocol = acceptProxyProtocol
 		} else {
 			in.StreamSetting.WSSettings = &coreConf.WebSocketConfig{
-				AcceptProxyProtocol: option.XrayOptions.EnableProxyProtocol,
+				AcceptProxyProtocol: acceptProxyProtocol,
 			} //Enable proxy protocol
 		}
 	default:
-		socketConfig := &coreConf.SocketConfig{
-			AcceptProxyProtocol: option.XrayOptions.EnableProxyProtocol,
-			TFO:                 option.XrayOptions.EnableTFO,
-		} //Enable proxy protocol
-		in.StreamSetting.SocketSettings = socketConfig
+		if in.StreamSetting.SocketSettings == nil {
+			in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
+		}
+		in.StreamSetting.SocketSettings.AcceptProxyProtocol = acceptProxyProtocol
+		in.StreamSetting.SocketSettings.TFO = option.XrayOptions.EnableTFO
+	}
+	if nodeInfo.Common != nil && len(nodeInfo.Common.TrustedXForwardedFor) > 0 {
+		if in.StreamSetting.SocketSettings == nil {
+			in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
+		}
+		in.StreamSetting.SocketSettings.TrustedXForwardedFor = append([]string(nil), nodeInfo.Common.TrustedXForwardedFor...)
 	}
 	// Set TLS or Reality settings
 	switch nodeInfo.Security {
@@ -107,8 +114,7 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 		case "none", "":
 			break // disable
 		default:
-			in.StreamSetting.Security = "tls"
-			in.StreamSetting.TLSSettings = &coreConf.TLSConfig{
+			tlsConfig := &coreConf.TLSConfig{
 				Certs: []*coreConf.TLSCertConfig{
 					{
 						CertFile:     option.CertConfig.CertFile,
@@ -118,14 +124,25 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 				},
 				RejectUnknownSNI: option.CertConfig.RejectUnknownSni,
 			}
+			if nodeInfo.VAllss != nil && len(nodeInfo.VAllss.TlsSettings.ECH) > 0 {
+				echKeys, echErr := extractECHServerKeys(nodeInfo.VAllss.TlsSettings.ECH)
+				if echErr != nil {
+					return nil, fmt.Errorf("parse ECH server keys: %w", echErr)
+				}
+				tlsConfig.ECHServerKeys = echKeys
+			}
+			in.StreamSetting.Security = "tls"
+			in.StreamSetting.TLSSettings = tlsConfig
 		}
 	case panel.Reality:
 		// Reality
 		in.StreamSetting.Security = "reality"
 		v := nodeInfo.VAllss
+		serverNames := v.TlsSettings.EffectiveServerNames()
+		shortIds := v.TlsSettings.EffectiveShortIds()
 		dest := v.TlsSettings.Dest
 		if dest == "" {
-			dest = v.TlsSettings.ServerName
+			dest = v.TlsSettings.PrimaryServerName()
 		}
 		xver := v.TlsSettings.Xver
 		if xver == 0 {
@@ -143,12 +160,12 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 			Dest:         d,
 			Xver:         xver,
 			Show:         false,
-			ServerNames:  []string{v.TlsSettings.ServerName},
+			ServerNames:  serverNames,
 			PrivateKey:   v.TlsSettings.PrivateKey,
 			MinClientVer: v.RealityConfig.MinClientVer,
 			MaxClientVer: v.RealityConfig.MaxClientVer,
 			MaxTimeDiff:  uint64(mtd.Microseconds()),
-			ShortIds:     []string{v.TlsSettings.ShortId},
+			ShortIds:     shortIds,
 			Mldsa65Seed:  v.TlsSettings.Mldsa65Seed,
 		}
 	default:
@@ -156,6 +173,78 @@ func buildInbound(option *conf.Options, nodeInfo *panel.NodeInfo, tag string) (*
 	}
 	in.Tag = tag
 	return in.Build()
+}
+
+func panelAcceptProxyProtocol(nodeInfo *panel.NodeInfo) bool {
+	if nodeInfo == nil {
+		return false
+	}
+	var raw json.RawMessage
+	switch {
+	case nodeInfo.VAllss != nil:
+		raw = nodeInfo.VAllss.NetworkSettings
+	case nodeInfo.Trojan != nil:
+		raw = nodeInfo.Trojan.NetworkSettings
+	}
+	if len(raw) == 0 {
+		return false
+	}
+	var settings struct {
+		AcceptProxyProtocol bool `json:"acceptProxyProtocol"`
+	}
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		return false
+	}
+	return settings.AcceptProxyProtocol
+}
+
+func extractECHServerKeys(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	var cfg struct {
+		Enabled bool   `json:"enabled"`
+		Key     string `json:"key"`
+		KeyPath string `json:"key_path"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return "", fmt.Errorf("decode ech settings: %w", err)
+	}
+	if !cfg.Enabled {
+		return "", nil
+	}
+	var pemData []byte
+	switch {
+	case strings.TrimSpace(cfg.Key) != "":
+		pemData = []byte(cfg.Key)
+	case strings.TrimSpace(cfg.KeyPath) != "":
+		data, err := os.ReadFile(cfg.KeyPath)
+		if err != nil {
+			return "", fmt.Errorf("read ech key_path: %w", err)
+		}
+		pemData = data
+	default:
+		return "", errors.New("ech enabled but neither key nor key_path is set")
+	}
+	return echPEMToBase64(pemData)
+}
+
+func echPEMToBase64(data []byte) (string, error) {
+	trimmed := strings.TrimSpace(string(data))
+	if !strings.Contains(trimmed, "-----") {
+		if _, err := base64.StdEncoding.DecodeString(trimmed); err != nil {
+			return "", fmt.Errorf("invalid raw base64 ech key: %w", err)
+		}
+		return trimmed, nil
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return "", errors.New("invalid ech PEM block")
+	}
+	if block.Type != "ECH KEYS" {
+		return "", fmt.Errorf("unexpected ech PEM type %q", block.Type)
+	}
+	return base64.StdEncoding.EncodeToString(block.Bytes), nil
 }
 
 func buildV2ray(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) error {
@@ -308,16 +397,13 @@ func buildShadowsocks(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *c
 	settings := &coreConf.ShadowsocksServerConfig{
 		Cipher: s.Cipher,
 	}
-	p := make([]byte, 32)
-	_, err := rand.Read(p)
-	if err != nil {
-		return fmt.Errorf("generate random password error: %s", err)
-	}
-	randomPasswd := hex.EncodeToString(p)
 	cipher := s.Cipher
+	randomPasswd, err := generateShadowsocksPlaceholderPassword(s.Cipher, s.ServerKey != "")
+	if err != nil {
+		return err
+	}
 	if s.ServerKey != "" {
 		settings.Password = s.ServerKey
-		randomPasswd = base64.StdEncoding.EncodeToString([]byte(randomPasswd))
 		cipher = ""
 	}
 	defaultSSuser := &coreConf.ShadowsocksUserConfig{
@@ -334,6 +420,25 @@ func buildShadowsocks(config *conf.Options, nodeInfo *panel.NodeInfo, inbound *c
 		return fmt.Errorf("marshal shadowsocks settings error: %s", err)
 	}
 	return nil
+}
+
+func generateShadowsocksPlaceholderPassword(cipher string, isSS2022 bool) (string, error) {
+	if isSS2022 {
+		keyLen := 32
+		if cipher == "2022-blake3-aes-128-gcm" {
+			keyLen = 16
+		}
+		raw := make([]byte, keyLen)
+		if _, err := rand.Read(raw); err != nil {
+			return "", fmt.Errorf("generate random password error: %s", err)
+		}
+		return base64.StdEncoding.EncodeToString(raw), nil
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate random password error: %s", err)
+	}
+	return fmt.Sprintf("%x", raw), nil
 }
 
 func buildVlessFallbacks(fallbackConfigs []conf.FallBackConfigForXray) ([]*coreConf.VLessInboundFallback, error) {

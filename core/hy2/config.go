@@ -215,6 +215,7 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 		obs = []outbounds.OutboundEntry{{
 			Name: "default",
 			Outbound: &safeResolvedPluggableOutbound{
+				tag:      n.Tag,
 				next:     outbounds.NewDirectOutboundSimple(outbounds.DirectOutboundModeAuto),
 				resolver: resolve,
 			},
@@ -231,7 +232,7 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 			case "direct":
 				ob, err = serverConfigOutboundDirectToOutbound(entry.Direct)
 				if err == nil {
-					ob = &safeResolvedPluggableOutbound{next: ob, resolver: resolve}
+					ob = &safeResolvedPluggableOutbound{tag: n.Tag, next: ob, resolver: resolve}
 				}
 			case "socks5":
 				ob, err = serverConfigOutboundSOCKS5ToOutbound(entry.SOCKS5)
@@ -278,7 +279,7 @@ func (n *Hysteria2node) getOutboundConfig(c *serverConfig) (server.Outbound, err
 	}
 
 	return &outbounds.PluggableOutboundAdapter{
-		PluggableOutbound: resolve(&safeResolvedPluggableOutbound{next: uOb}),
+		PluggableOutbound: resolve(&safeResolvedPluggableOutbound{tag: n.Tag, next: uOb}),
 	}, nil
 }
 

@@ -16,6 +16,7 @@ import (
 type Conf struct {
 	AccessLog   accesslog.Config `json:"AccessLog"`
 	LogConfig   LogConfig        `json:"Log"`
+	PprofPort   int              `json:"PprofPort"`
 	CoresConfig []CoreConfig     `json:"Cores"`
 	NodeConfig  []NodeConfig     `json:"Nodes"`
 }

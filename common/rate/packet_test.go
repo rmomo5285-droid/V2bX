@@ -36,7 +36,7 @@ func (c *testPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
 func TestPacketRateLimitSharesBudgetAndCloseUnblocks(t *testing.T) {
 	upstream := new(testPacketConn)
 	bucket := ratelimit.NewBucket(time.Hour, 4)
-	conn := NewPacketConnRateLimiter(upstream, bucket, nil)
+	conn := NewPacketConnRateLimiter(upstream, WrapBucket(bucket), nil)
 	t.Cleanup(func() { _ = conn.Close() })
 	buffer := buf.NewPacket()
 	if _, err := conn.ReadPacket(buffer); err != nil {
@@ -77,7 +77,7 @@ func TestPacketRateLimitSharesBudgetAndCloseUnblocks(t *testing.T) {
 func TestPacketRateWaitUsesNewDeadline(t *testing.T) {
 	bucket := ratelimit.NewBucket(time.Hour, 1)
 	_ = bucket.Take(1)
-	conn := NewPacketConnRateLimiter(new(testPacketConn), bucket, nil)
+	conn := NewPacketConnRateLimiter(new(testPacketConn), WrapBucket(bucket), nil)
 	t.Cleanup(func() { _ = conn.Close() })
 	result := make(chan error, 1)
 	go func() {

@@ -13,6 +13,37 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+type apiBackoff struct {
+	mu            sync.Mutex
+	skipRemaining int
+}
+
+func (b *apiBackoff) shouldSkip() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.skipRemaining > 0 {
+		b.skipRemaining--
+		return true
+	}
+	return false
+}
+
+func (b *apiBackoff) onSuccess() {
+	b.mu.Lock()
+	b.skipRemaining = 0
+	b.mu.Unlock()
+}
+
+func (b *apiBackoff) onFailure() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.skipRemaining <= 0 {
+		b.skipRemaining = 1
+	} else if b.skipRemaining < 8 {
+		b.skipRemaining *= 2
+	}
+}
+
 type Controller struct {
 	telemetry                 nodeTelemetry
 	telemetryPeriodic         *task.Task
@@ -22,6 +53,8 @@ type Controller struct {
 	nodeAdded                 bool
 	onlineReportMu            sync.Mutex
 	trafficReportMu           sync.Mutex
+	pullBackoff               apiBackoff
+	pushBackoff               apiBackoff
 	pendingTraffic            map[int]panel.UserTraffic
 	trafficStateDir           string
 	savedTrafficChecked       bool
@@ -102,7 +135,7 @@ func (c *Controller) Start() (startErr error) {
 	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, c.aliveMap)
 	c.limiter = l
 	l.NodeID = node.Id
-	l.OnlineMinTraffic = c.Options.DeviceOnlineMinTraffic * 1000
+	l.OnlineMinTraffic = c.effectiveDeviceOnlineMinTraffic(node) * 1000
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {
 		return fmt.Errorf("update rule error: %s", err)
@@ -116,7 +149,8 @@ func (c *Controller) Start() (startErr error) {
 	}
 	// Add new tag
 	c.nodeAdded = true // Also clean up a partially constructed inbound on failure.
-	err = safeCoreCall("add initial node", func() error { return c.server.AddNode(c.tag, node, c.Options) })
+	effectiveOpts := c.effectiveNodeOptions(node)
+	err = safeCoreCall("add initial node", func() error { return c.server.AddNode(c.tag, node, effectiveOpts) })
 	if err != nil {
 		return fmt.Errorf("add new node error: %s", err)
 	}
@@ -183,4 +217,37 @@ func (c *Controller) Close() error {
 
 func (c *Controller) buildNodeTag(node *panel.NodeInfo) string {
 	return fmt.Sprintf("[%s]-%s:%d", c.apiClient.APIHost, node.Type, node.Id)
+}
+
+func (c *Controller) effectiveDeviceOnlineMinTraffic(node *panel.NodeInfo) int64 {
+	if c.Options != nil && c.Options.DeviceOnlineMinTraffic > 0 {
+		return c.Options.DeviceOnlineMinTraffic
+	}
+	if node != nil && node.DeviceOnlineMinTraffic > 0 {
+		return node.DeviceOnlineMinTraffic
+	}
+	return 0
+}
+
+func (c *Controller) effectiveReportMinTraffic(node *panel.NodeInfo) int64 {
+	if c.Options != nil && c.Options.ReportMinTraffic > 0 {
+		return c.Options.ReportMinTraffic
+	}
+	if node != nil && node.NodeReportMinTraffic > 0 {
+		return node.NodeReportMinTraffic
+	}
+	return 0
+}
+
+func (c *Controller) effectiveNodeOptions(node *panel.NodeInfo) *conf.Options {
+	if c.Options == nil {
+		return nil
+	}
+	reportMin := c.effectiveReportMinTraffic(node)
+	if reportMin == c.Options.ReportMinTraffic {
+		return c.Options
+	}
+	cloned := *c.Options
+	cloned.ReportMinTraffic = reportMin
+	return &cloned
 }
