@@ -141,7 +141,7 @@ func TestProbeLogFilteringSafetyConditions(t *testing.T) {
 		{Host: "www.gstatic.com", DestPort: 443, Action: "error", UploadBytes: 0, DownloadBytes: 0, DurationMs: 10},
 		{Host: "www.gstatic.com", DestPort: 8443, Action: "allow", UploadBytes: 100, DownloadBytes: 100, DurationMs: 50},
 		{Host: "www.gstatic.com", DestPort: 443, Action: "allow", UploadBytes: 40000, DownloadBytes: 25537, DurationMs: 100}, // 65537 > 64KiB
-		{Host: "www.gstatic.com", DestPort: 443, Action: "allow", UploadBytes: 100, DownloadBytes: 100, DurationMs: 30001},     // > 30s
+		{Host: "www.gstatic.com", DestPort: 443, Action: "allow", UploadBytes: 100, DownloadBytes: 100, DurationMs: 30001},   // > 30s
 		{Host: "api.openai.com", DestPort: 443, Action: "allow", UploadBytes: 100, DownloadBytes: 100, DurationMs: 100},
 	}
 	for i, ev := range keepCases {

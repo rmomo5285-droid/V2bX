@@ -60,9 +60,9 @@ type Route struct {
 }
 
 type CustomRouteRule struct {
-	Name     string           `json:"name,omitempty"`
-	Disabled bool             `json:"disabled,omitempty"`
-	Match    CustomRouteMatch `json:"match"`
+	Name     string            `json:"name,omitempty"`
+	Disabled bool              `json:"disabled,omitempty"`
+	Match    CustomRouteMatch  `json:"match"`
 	Action   CustomRouteAction `json:"action"`
 }
 
