@@ -9,6 +9,7 @@ import (
 
 	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/common/accesslog"
+	"github.com/InazumaV/V2bX/common/sysmon"
 	"github.com/InazumaV/V2bX/common/telemetry"
 )
 
@@ -169,6 +170,14 @@ func (c *Controller) telemetryHeartbeat() error {
 	e.TelemetryDropped = ts.Dropped
 	e.TelemetryFailed = ts.Failed
 	e.TelemetryUncertain = ts.Uncertain
+	if c.limiter != nil {
+		e.OnlineUsers = c.limiter.OnlineUserCount()
+		e.ActiveTCP, e.ActiveUDP = c.limiter.ActiveConnCounts()
+	}
+	pm := sysmon.Snapshot()
+	e.ProcCPUPct = pm.ProcCPUPct
+	e.ProcMemMB = pm.ProcMemMB
+	e.Goroutines = pm.Goroutines
 	telemetry.Record(e)
 	return nil
 }

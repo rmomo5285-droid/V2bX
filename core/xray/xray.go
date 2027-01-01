@@ -3,6 +3,7 @@ package xray
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"encoding/json/v2"
@@ -73,6 +74,38 @@ func parseConnectionConfig(c *conf.XrayConnectionConfig) (policy *coreConf.Polic
 		BufferSize:        &c.BufferSize,
 	}
 	return
+}
+
+func normalizeLegacyCustomOutbound(data []byte) ([]byte, int) {
+	var raw []map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return data, 0
+	}
+	converted := 0
+	for i, item := range raw {
+		proto, ok := item["protocol"].(string)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(proto), "blackhole") {
+			item["protocol"] = "freedom"
+			item["settings"] = map[string]any{
+				"firewall": []map[string]string{
+					{"action": "block"},
+				},
+			}
+			raw[i] = item
+			converted++
+		}
+	}
+	if converted == 0 {
+		return data, 0
+	}
+	out, err := json.Marshal(raw)
+	if err != nil {
+		return data, 0
+	}
+	return out, converted
 }
 
 func getCore(c *conf.XrayConfig) *core.Instance {
@@ -146,6 +179,13 @@ func getCore(c *conf.XrayConfig) *core.Instance {
 		if err != nil {
 			log.WithField("err", err).Panic("Failed to read Custom Outbound config file")
 		} else {
+			if normalized, converted := normalizeLegacyCustomOutbound(data); converted > 0 {
+				log.WithFields(log.Fields{
+					"path":      c.OutboundConfigPath,
+					"converted": converted,
+				}).Warn("Legacy blackhole outbound auto-converted to freedom firewall block; please update custom_outbound.json")
+				data = normalized
+			}
 			if err = json.Unmarshal(data, &coreCustomOutboundConfig); err != nil {
 				log.WithField("err", err).Panic("Failed to unmarshal Custom Outbound config")
 			}

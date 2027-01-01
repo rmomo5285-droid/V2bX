@@ -457,6 +457,9 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 			traffic.OutboundTag = c.Outbounds[0].Name
 		}
 	}
+	if traffic.EventLogger != nil {
+		traffic.EventLogger.OutboundTag = traffic.OutboundTag
+	}
 	streamUsers := traffic.StreamUsers
 	requestHook := newPolicyRequestHook(n.Tag, sniffHook, streamUsers, n.Logger)
 	requestHook.events = traffic.EventLogger

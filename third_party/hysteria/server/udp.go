@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -19,6 +20,8 @@ const (
 	maxUDPSessions      = 1024
 )
 
+var errUDPClientDisconnect = errors.New("udp client disconnected")
+
 type udpIO interface {
 	ReceiveMessage() (*protocol.UDPMessage, error)
 	SendMessage([]byte, *protocol.UDPMessage) error
@@ -29,7 +32,7 @@ type udpIO interface {
 
 type udpEventLogger interface {
 	New(sessionID uint32, reqAddr string)
-	Close(sessionID uint32, err error)
+	Close(sessionID uint32, tx, rx uint64, err error)
 }
 
 type udpSessionEntry struct {
@@ -41,12 +44,15 @@ type udpSessionEntry struct {
 	IO           udpIO
 
 	DialFunc func(addr string) (UDPConn, error)
-	ExitFunc func(err error)
+	ExitFunc func(tx, rx uint64, err error)
 
 	held     []*protocol.UDPMessage // Messages held back until the hook is done with them
 	conn     UDPConn
 	connLock sync.Mutex
 	closed   bool
+
+	tx atomic.Uint64
+	rx atomic.Uint64
 
 	aclCache map[string]error
 }
@@ -54,7 +60,7 @@ type udpSessionEntry struct {
 func newUDPSessionEntry(
 	id uint32, io udpIO,
 	dialFunc func(string) (UDPConn, error),
-	exitFunc func(error),
+	exitFunc func(uint64, uint64, error),
 ) (e *udpSessionEntry) {
 	e = &udpSessionEntry{
 		ID:   id,
@@ -87,7 +93,7 @@ func (e *udpSessionEntry) CloseWithErr(err error) {
 	}
 	e.connLock.Unlock()
 
-	e.ExitFunc(err)
+	e.ExitFunc(e.tx.Load(), e.rx.Load(), err)
 }
 
 // Feed feeds a UDP message to the session.
@@ -155,7 +161,11 @@ func (e *udpSessionEntry) write(dfMsg *protocol.UDPMessage) (int, error) {
 		if err := hook.CheckUDPPacket(e.ID, addr, dfMsg.Data); err != nil {
 			return 0, err
 		}
-		return e.conn.WriteTo(dfMsg.Data, addr)
+		n, err := e.conn.WriteTo(dfMsg.Data, addr)
+		if err == nil && n > 0 {
+			e.tx.Add(uint64(n))
+		}
+		return n, err
 	}
 	if e.OverrideAddr == "" {
 		if err := e.checkAddr(addr); err != nil {
@@ -163,7 +173,11 @@ func (e *udpSessionEntry) write(dfMsg *protocol.UDPMessage) (int, error) {
 		}
 	}
 
-	return e.conn.WriteTo(dfMsg.Data, addr)
+	n, err := e.conn.WriteTo(dfMsg.Data, addr)
+	if err == nil && n > 0 {
+		e.tx.Add(uint64(n))
+	}
+	return n, err
 }
 
 // checkAddr checks outbound policy for the given address.
@@ -266,6 +280,9 @@ func (e *udpSessionEntry) receiveLoop() {
 			e.CloseWithErr(err)
 			return
 		}
+		if udpN > 0 {
+			e.rx.Add(uint64(udpN))
+		}
 	}
 }
 
@@ -359,7 +376,11 @@ func (m *udpSessionManager) cleanup(idleOnly bool) {
 	for _, entry := range timeoutEntry {
 		// This eventually calls entry.ExitFunc,
 		// where the m.mutex will be locked again to remove the entry from the map.
-		entry.CloseWithErr(nil)
+		if idleOnly {
+			entry.CloseWithErr(nil)
+		} else {
+			entry.CloseWithErr(errUDPClientDisconnect)
+		}
 	}
 }
 
@@ -392,9 +413,9 @@ func (m *udpSessionManager) feed(msg *protocol.UDPMessage) {
 			}
 			return conn, nil
 		}
-		exitFunc := func(err error) {
+		exitFunc := func(tx, rx uint64, err error) {
 			// Log the event
-			m.eventLogger.Close(entry.ID, err)
+			m.eventLogger.Close(entry.ID, tx, rx, err)
 
 			// Remove the session from the map
 			m.mutex.Lock()

@@ -82,13 +82,13 @@ func (o *panelRuleOutbound) check(network, reqAddr string) error {
 		return safetyRuleRejection(reason, reqAddr)
 	}
 	if port, reject := l.CheckPortTarget(network, reqAddr); reject {
-		return fmt.Errorf("%w: %s/%d", errPanelRuleRejected, network, port)
+		return &policyRejectError{cause: fmt.Errorf("%w: %s/%d", errPanelRuleRejected, network, port), reason: "panel_port"}
 	}
 	if l.CheckIPRule(destination) {
-		return fmt.Errorf("%w: %s", errPanelRuleRejected, destination)
+		return &policyRejectError{cause: fmt.Errorf("%w: %s", errPanelRuleRejected, destination), reason: "panel_ip"}
 	}
 	if l.CheckDomainRule(destination) {
-		return fmt.Errorf("%w: %s", errPanelRuleRejected, destination)
+		return &policyRejectError{cause: fmt.Errorf("%w: %s", errPanelRuleRejected, destination), reason: "panel_domain"}
 	}
 	return nil
 }
@@ -161,7 +161,7 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 				if v4Bad {
 					return safetyRuleRejection(v4BadReason, target)
 				}
-				return fmt.Errorf("%w: %s", errPanelRuleRejected, target)
+				return &policyRejectError{cause: fmt.Errorf("%w: %s", errPanelRuleRejected, target), reason: "panel_ip"}
 			}
 			info.IPv4 = nil
 		}
@@ -171,7 +171,7 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 				if v6Bad {
 					return safetyRuleRejection(v6BadReason, target)
 				}
-				return fmt.Errorf("%w: %s", errPanelRuleRejected, target)
+				return &policyRejectError{cause: fmt.Errorf("%w: %s", errPanelRuleRejected, target), reason: "panel_ip"}
 			}
 			info.IPv6 = nil
 		}

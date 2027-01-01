@@ -114,6 +114,7 @@ type Options struct {
 	SendIP                 string          `json:"SendIP"`
 	DeviceOnlineMinTraffic int64           `json:"DeviceOnlineMinTraffic"`
 	ReportMinTraffic       int64           `json:"ReportMinTraffic"`
+	EntryTag               string          `json:"EntryTag"`
 	LimitConfig            LimitConfig     `json:"LimitConfig"`
 	RawOptions             json.RawMessage `json:"RawOptions"`
 	XrayOptions            *XrayOptions    `json:"XrayOptions"`

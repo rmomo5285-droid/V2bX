@@ -130,6 +130,12 @@ func (s *serverImpl) handleClient(conn *quic.Conn) {
 	err := h3s.ServeQUICConn(conn)
 	// If the client is authenticated, we need to log the disconnect event
 	if handler.authenticated {
+		if done := handler.udpSMDoneCh(); done != nil {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		if tl := s.config.TrafficLogger; tl != nil {
 			tl.LogOnlineState(handler.authID, false)
 		}
@@ -149,7 +155,14 @@ type h3sHandler struct {
 	authID        string
 	connID        uint32 // a random id for dump streams
 
-	udpSM *udpSessionManager // Only set after authentication
+	udpSM     *udpSessionManager // Only set after authentication
+	udpSMDone chan struct{}
+}
+
+func (h *h3sHandler) udpSMDoneCh() <-chan struct{} {
+	h.authMutex.Lock()
+	defer h.authMutex.Unlock()
+	return h.udpSMDone
 }
 
 func newH3sHandler(config *Config, conn *quic.Conn) *h3sHandler {
@@ -217,6 +230,8 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// We use sync.Once to make sure that only one goroutine is started,
 			// as ServeHTTP may be called by multiple goroutines simultaneously
 			if !h.config.DisableUDP {
+				done := make(chan struct{})
+				h.udpSMDone = done
 				go func() {
 					sm := newUDPSessionManager(
 						&udpIOImpl{
@@ -231,7 +246,10 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						h.config.UDPIdleTimeout,
 					)
 					h.udpSM = sm
-					go sm.Run()
+					go func() {
+						defer close(done)
+						_ = sm.Run()
+					}()
 				}()
 			}
 		} else {
@@ -331,10 +349,17 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
 	}
 	// Dial target
 	streamStats.State.Store(StreamStateConnecting)
+	dialStart := time.Now()
 	tConn, err := h.config.Outbound.TCP(&RequestInfo{
 		AuthID:     h.authID,
 		ClientAddr: h.conn.RemoteAddr(),
 	}, reqAddr)
+	if dialMs := time.Since(dialStart).Milliseconds(); dialMs > 0 {
+		if dialMs > 65535 {
+			dialMs = 65535
+		}
+		streamStats.DialMs.Store(uint32(dialMs))
+	}
 	if err != nil {
 		if !hooked {
 			_ = protocol.WriteTCPResponse(stream, false, err.Error())
@@ -497,8 +522,12 @@ func (l *udpEventLoggerImpl) New(sessionID uint32, reqAddr string) {
 	}
 }
 
-func (l *udpEventLoggerImpl) Close(sessionID uint32, err error) {
+func (l *udpEventLoggerImpl) Close(sessionID uint32, tx, rx uint64, err error) {
 	if l.EventLogger != nil {
+		if statsLogger, ok := l.EventLogger.(UDPSessionStatsEventLogger); ok {
+			statsLogger.UDPErrorWithStats(l.Conn.RemoteAddr(), l.AuthID, sessionID, tx, rx, err)
+			return
+		}
 		l.EventLogger.UDPError(l.Conn.RemoteAddr(), l.AuthID, sessionID, err)
 	}
 }

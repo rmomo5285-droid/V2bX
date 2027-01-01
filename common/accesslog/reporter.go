@@ -37,6 +37,9 @@ type Event struct {
 	UploadBytes    uint64 `json:"upload_bytes"`
 	DownloadBytes  uint64 `json:"download_bytes"`
 	DurationMs     uint32 `json:"duration_ms"`
+	DialMs         uint16 `json:"dial_ms,omitempty"`
+	CloseReason    string `json:"close_reason,omitempty"`
+	EntryTag       string `json:"entry_tag,omitempty"`
 	TrafficTracked uint8  `json:"traffic_tracked"`
 	UDPTargets     uint16 `json:"udp_targets"`
 }
@@ -53,6 +56,9 @@ type Details struct {
 	UploadBytes    uint64
 	DownloadBytes  uint64
 	DurationMs     uint32
+	DialMs         uint16
+	CloseReason    string
+	EntryTag       string
 	TrafficTracked bool
 	UDPTargets     uint16
 }
@@ -142,6 +148,12 @@ func NewDetailedEvent(nodeID, uid int, source, network, target string, d Details
 	if d.TrafficTracked {
 		tracked = 1
 	}
+	entryTag := sanitizeToken(d.EntryTag, 32)
+	if entryTag == "" {
+		if v, ok := defaultEntryTag.Load().(string); ok {
+			entryTag = v
+		}
+	}
 	return Event{
 		StartedAt:      startedAt,
 		Time:           ts.Format("2006-01-02 15:04:05"),
@@ -160,6 +172,9 @@ func NewDetailedEvent(nodeID, uid int, source, network, target string, d Details
 		UploadBytes:    d.UploadBytes,
 		DownloadBytes:  d.DownloadBytes,
 		DurationMs:     durationMs,
+		DialMs:         d.DialMs,
+		CloseReason:    sanitizeToken(strings.ToLower(d.CloseReason), 32),
+		EntryTag:       entryTag,
 		TrafficTracked: tracked,
 		UDPTargets:     d.UDPTargets,
 	}, true
@@ -194,12 +209,14 @@ type Reporter struct {
 }
 
 var active atomic.Pointer[Reporter]
+var defaultEntryTag atomic.Value
 
 func Configure(cfg Config, statusPath string) error {
 	cfg, err := cfg.Prepare()
 	if err != nil {
 		return err
 	}
+	defaultEntryTag.Store(sanitizeToken(cfg.EntryTag, 32))
 	var next *Reporter
 	if cfg.Enabled {
 		next = newReporter(cfg, statusPath)
@@ -250,7 +267,8 @@ func newReporter(cfg Config, statusPath string) *Reporter {
 
 func eventBytes(e Event) int {
 	return 192 + len(e.Time) + len(e.Network) + len(e.UserIP) + len(e.Host) + len(e.DestIP) +
-		len(e.StartedAt) + len(e.Action) + len(e.RejectReason) + len(e.SniffProtocol) + len(e.OutboundTag) + len(e.CoreType)
+		len(e.StartedAt) + len(e.Action) + len(e.RejectReason) + len(e.SniffProtocol) + len(e.OutboundTag) + len(e.CoreType) +
+		len(e.CloseReason) + len(e.EntryTag)
 }
 
 // Try never waits for network I/O. Limits include both queue count and bytes.
@@ -290,7 +308,7 @@ func (r *Reporter) Close() {
 		close(r.stop)
 	}
 	r.mu.Unlock()
-	timer := time.NewTimer(3 * time.Second)
+	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-r.done:

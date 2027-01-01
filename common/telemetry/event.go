@@ -36,8 +36,14 @@ type Event struct {
 	PendingUsers        uint32 `json:"pending_users"`
 	PendingUpload       uint64 `json:"pending_upload"`
 	PendingDownload     uint64 `json:"pending_download"`
-	SavedFiles          uint32 `json:"saved_files"`
-	SavedScanError      uint8  `json:"saved_scan_error"`
+	SavedFiles          uint32  `json:"saved_files"`
+	SavedScanError      uint8   `json:"saved_scan_error"`
+	OnlineUsers         uint32  `json:"online_users,omitempty"`
+	ActiveTCP           uint32  `json:"active_tcp,omitempty"`
+	ActiveUDP           uint32  `json:"active_udp,omitempty"`
+	ProcCPUPct          float32 `json:"proc_cpu_pct,omitempty"`
+	ProcMemMB           uint32  `json:"proc_mem_mb,omitempty"`
+	Goroutines          uint32  `json:"goroutines,omitempty"`
 }
 
 func Timestamp(t time.Time) string {

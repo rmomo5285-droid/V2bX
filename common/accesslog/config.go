@@ -34,6 +34,7 @@ type Config struct {
 	TelemetryDisabled bool
 	TelemetryTable    string
 	TelemetryEndpoint string
+	EntryTag          string
 }
 
 // ForTelemetry preserves the existing transport and credentials, deriving a
@@ -148,29 +149,33 @@ func (c Config) Prepare() (Config, error) {
 		return c, fmt.Errorf("invalid access log password")
 	}
 	if c.QueueCapacity == 0 {
-		c.QueueCapacity = 1024
+		c.QueueCapacity = 4096
 	}
 	if c.QueueMaxBytes == 0 {
-		c.QueueMaxBytes = 1 << 20
+		c.QueueMaxBytes = 4 << 20
 	}
 	if c.BatchSize == 0 {
-		c.BatchSize = 128
+		c.BatchSize = 512
 	}
 	if c.BatchMaxBytes == 0 {
-		c.BatchMaxBytes = 64 << 10
+		c.BatchMaxBytes = 512 << 10
 	}
-	if c.QueueCapacity < 1 || c.QueueCapacity > 16384 || c.QueueMaxBytes < 4096 || c.QueueMaxBytes > 16<<20 || c.BatchSize < 1 || c.BatchSize > 1024 || c.BatchMaxBytes < 4096 || c.BatchMaxBytes > 256<<10 {
+	if c.QueueCapacity < 1 || c.QueueCapacity > 32768 || c.QueueMaxBytes < 4096 || c.QueueMaxBytes > 32<<20 || c.BatchSize < 1 || c.BatchSize > 2048 || c.BatchMaxBytes < 4096 || c.BatchMaxBytes > 2<<20 {
 		return c, fmt.Errorf("access log queue/batch limits out of range")
 	}
 	if c.FlushInterval == "" {
-		c.FlushInterval = "5s"
+		c.FlushInterval = "15s"
 	}
 	if c.RequestTimeout == "" {
 		c.RequestTimeout = "10s"
 	}
 	for name, value := range map[string]string{"FlushInterval": c.FlushInterval, "RequestTimeout": c.RequestTimeout} {
 		d, err := time.ParseDuration(value)
-		if err != nil || d < 100*time.Millisecond || d > time.Minute {
+		maxDuration := time.Minute
+		if name == "FlushInterval" {
+			maxDuration = 2 * time.Minute
+		}
+		if err != nil || d < 100*time.Millisecond || d > maxDuration {
 			return c, fmt.Errorf("invalid access log %s", name)
 		}
 	}

@@ -7,8 +7,10 @@
     {
         "tag": "IPv6_out",
         "protocol": "freedom",
-        "settings": {
-            "domainStrategy": "UseIPv6"
+        "streamSettings": {
+            "sockopt": {
+                "domainStrategy": "UseIPv6"
+            }
         }
     },
     {
@@ -22,7 +24,14 @@
         }
     },
     {
-        "protocol": "blackhole",
-        "tag": "block"
+        "protocol": "freedom",
+        "tag": "block",
+        "settings": {
+            "firewall": [
+                {
+                    "action": "block"
+                }
+            ]
+        }
     }
 ]

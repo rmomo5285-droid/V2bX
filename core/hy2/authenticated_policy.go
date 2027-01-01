@@ -118,6 +118,10 @@ func (h *policyRequestHook) CheckUDPAssociation(authID string, _ uint32, reqAddr
 	return h.authenticatedUDPPolicy(authID, reqAddr, nil, true)
 }
 
-func (h *policyRequestHook) CheckUDPPacket(authID string, _ uint32, reqAddr string, payload []byte) error {
-	return h.authenticatedUDPPolicy(authID, reqAddr, payload, false)
+func (h *policyRequestHook) CheckUDPPacket(authID string, sessionID uint32, reqAddr string, payload []byte) error {
+	err := h.authenticatedUDPPolicy(authID, reqAddr, payload, false)
+	if err == nil && h.events != nil {
+		h.events.recordUDPTarget(authID, sessionID, reqAddr)
+	}
+	return err
 }

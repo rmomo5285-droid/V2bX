@@ -28,7 +28,10 @@ func Init() {
 
 type Limiter struct {
 	NodeID           int
+	EntryTag         string
 	OnlineMinTraffic int64
+	activeTCP        atomic.Int32
+	activeUDP        atomic.Int32
 	onlineMu         sync.Mutex
 	devices          map[deviceKey]*deviceState
 	recentDevices    recentDevices

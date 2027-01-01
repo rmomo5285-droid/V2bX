@@ -73,7 +73,7 @@ func TestGuardedSystemDialerFiltersPlaceholderUnsafeRecordAndFallsBackWithHappyE
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("Happy Eyeballs fallback took too long: %v", elapsed)
 	}
-	gotIP, gotAction, gotReason := res.details("")
+	gotIP, gotAction, gotReason, _ := res.details("")
 	if gotIP != "93.184.216.34" || gotAction != "allow" || gotReason != "" {
 		t.Fatalf("unexpected dial result: ip=%q action=%q reason=%q", gotIP, gotAction, gotReason)
 	}
@@ -112,7 +112,7 @@ func TestGuardedSystemDialerRejectsPureDNSRebindingToMetadata(t *testing.T) {
 	if called {
 		t.Fatal("underlying dialer was invoked for metadata IP")
 	}
-	gotIP, gotAction, gotReason := res.details("")
+	gotIP, gotAction, gotReason, _ := res.details("")
 	if gotIP != "169.254.169.254" || gotAction != "reject" || gotReason != "safety:private_or_special_ip" {
 		t.Fatalf("unexpected reject details: ip=%q action=%q reason=%q", gotIP, gotAction, gotReason)
 	}

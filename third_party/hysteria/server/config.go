@@ -259,6 +259,12 @@ type EventLogger interface {
 	UDPError(addr net.Addr, id string, sessionID uint32, err error)
 }
 
+// UDPSessionStatsEventLogger is an optional extension of EventLogger that
+// receives per-session UDP byte counters when a UDP session closes.
+type UDPSessionStatsEventLogger interface {
+	UDPErrorWithStats(addr net.Addr, id string, sessionID uint32, tx, rx uint64, err error)
+}
+
 type HyStream interface {
 	StreamID() quic.StreamID
 	Read(p []byte) (n int, err error)
@@ -334,6 +340,9 @@ type StreamStats struct {
 
 	Tx atomic.Uint64
 	Rx atomic.Uint64
+
+	DialMs      atomic.Uint32
+	CloseReason utils.Atomic[string]
 
 	LastActiveTime utils.Atomic[time.Time]
 }

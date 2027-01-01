@@ -210,6 +210,49 @@ func (l *Limiter) RecordAccess(user, source, network, target string) {
 	l.RecordAccessDetail(user, source, network, target, accesslog.Details{})
 }
 
+func (l *Limiter) AddActiveConn(network string, delta int32) {
+	if l == nil {
+		return
+	}
+	switch network {
+	case "tcp":
+		l.activeTCP.Add(delta)
+	case "udp":
+		l.activeUDP.Add(delta)
+	}
+}
+
+func (l *Limiter) ActiveConnCounts() (tcp, udp uint32) {
+	if l == nil {
+		return 0, 0
+	}
+	if v := l.activeTCP.Load(); v > 0 {
+		tcp = uint32(v)
+	}
+	if v := l.activeUDP.Load(); v > 0 {
+		udp = uint32(v)
+	}
+	return tcp, udp
+}
+
+func (l *Limiter) OnlineUserCount() uint32 {
+	if l == nil {
+		return 0
+	}
+	l.onlineMu.Lock()
+	defer l.onlineMu.Unlock()
+	if len(l.devices) == 0 {
+		return 0
+	}
+	uids := make(map[int]struct{}, len(l.devices))
+	for _, state := range l.devices {
+		if state != nil && state.uid > 0 && state.refs > 0 {
+			uids[state.uid] = struct{}{}
+		}
+	}
+	return uint32(len(uids))
+}
+
 func (l *Limiter) RecordAccessDetail(user, source, network, target string, d accesslog.Details) {
 	if !accesslog.Enabled() || l == nil || l.NodeID == 0 {
 		return
@@ -217,6 +260,9 @@ func (l *Limiter) RecordAccessDetail(user, source, network, target string, d acc
 	v, ok := l.UserLimitInfo.Load(user)
 	if !ok {
 		return
+	}
+	if d.EntryTag == "" && l.EntryTag != "" {
+		d.EntryTag = l.EntryTag
 	}
 	event, ok := accesslog.NewDetailedEvent(l.NodeID, v.(*UserLimitInfo).UID, source, network, target, d)
 	if ok {

@@ -15,6 +15,7 @@ import (
 
 type apiBackoff struct {
 	mu            sync.Mutex
+	failures      int
 	skipRemaining int
 }
 
@@ -30,6 +31,7 @@ func (b *apiBackoff) shouldSkip() bool {
 
 func (b *apiBackoff) onSuccess() {
 	b.mu.Lock()
+	b.failures = 0
 	b.skipRemaining = 0
 	b.mu.Unlock()
 }
@@ -37,11 +39,12 @@ func (b *apiBackoff) onSuccess() {
 func (b *apiBackoff) onFailure() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.skipRemaining <= 0 {
-		b.skipRemaining = 1
-	} else if b.skipRemaining < 8 {
-		b.skipRemaining *= 2
+	b.failures++
+	shift := b.failures - 1
+	if shift > 3 {
+		shift = 3
 	}
+	b.skipRemaining = 1 << shift
 }
 
 type Controller struct {
@@ -54,7 +57,6 @@ type Controller struct {
 	onlineReportMu            sync.Mutex
 	trafficReportMu           sync.Mutex
 	pullBackoff               apiBackoff
-	pushBackoff               apiBackoff
 	pendingTraffic            map[int]panel.UserTraffic
 	trafficStateDir           string
 	savedTrafficChecked       bool
@@ -135,6 +137,7 @@ func (c *Controller) Start() (startErr error) {
 	l := limiter.AddLimiter(c.tag, &c.LimitConfig, c.userList, c.aliveMap)
 	c.limiter = l
 	l.NodeID = node.Id
+	l.EntryTag = c.Options.EntryTag
 	l.OnlineMinTraffic = c.effectiveDeviceOnlineMinTraffic(node) * 1000
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {

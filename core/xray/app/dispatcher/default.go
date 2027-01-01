@@ -153,11 +153,12 @@ func (*DefaultDispatcher) Close() error { return nil }
 type xrayConnStatsKey struct{}
 
 type xrayConnStats struct {
-	up       atomic.Int64
-	down     atomic.Int64
-	start    time.Time
-	flow     *trackedLink
-	linkDone chan struct{}
+	up          atomic.Int64
+	down        atomic.Int64
+	closeReason atomic.Pointer[string]
+	start       time.Time
+	flow        *trackedLink
+	linkDone    chan struct{}
 }
 
 func formatXrayDestinationTarget(destination net.Destination) string {
@@ -468,9 +469,10 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			timeoutReader = &buf.TimeoutWrapperReader{Reader: outbound.Reader}
 		}
 		outbound.Reader = &CounterReader{
-			Reader:  timeoutReader,
-			Counter: &ts.UpCounter,
-			Conn:    &cs.up,
+			Reader:      timeoutReader,
+			Counter:     &ts.UpCounter,
+			Conn:        &cs.up,
+			CloseReason: &cs.closeReason,
 		}
 		outbound.Writer = &dispatcher.SizeStatWriter{
 			Counter: downcounter,
@@ -832,17 +834,30 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 			}
 			cs.linkDone = make(chan struct{})
 			targetIP, action, reason := origDestIP, "allow", ""
+			var dialMs uint16
 			var dial *directDialResult
 			if _, direct := selected.(*freedom.Handler); direct {
 				dial = &directDialResult{outbound: ob}
 				ctx = context.WithValue(ctx, directDialKey{}, dial)
 			}
+			l.AddActiveConn(network, 1)
 			closed := make(chan struct{})
-			trackLink(ctx, link, device, func() { close(closed) })
+			trackLink(ctx, link, device, func() {
+				l.AddActiveConn(network, -1)
+				close(closed)
+			})
 			report := func() {
 				defer close(cs.linkDone)
 				if dial != nil {
-					targetIP, action, reason = dial.details(origDestIP)
+					targetIP, action, reason, dialMs = dial.details(origDestIP)
+				}
+				closeReason := "normal_eof"
+				if reason != "" {
+					closeReason = reason
+				} else if cs.flow != nil && cs.flow.ctx.Err() != nil {
+					closeReason = "policy_kick"
+				} else if r := cs.closeReason.Load(); r != nil && *r != "" {
+					closeReason = *r
 				}
 				l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
 					StartTime:      cs.start,
@@ -854,6 +869,8 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 					CoreType:       "xray",
 					UploadBytes:    uint64(max(0, cs.up.Load())),
 					DownloadBytes:  uint64(max(0, cs.down.Load())),
+					DialMs:         dialMs,
+					CloseReason:    closeReason,
 					TrafficTracked: true,
 				})
 			}

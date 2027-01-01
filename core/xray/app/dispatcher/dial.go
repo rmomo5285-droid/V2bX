@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/InazumaV/V2bX/limiter"
@@ -26,6 +27,7 @@ type directDialResult struct {
 	ip       string
 	action   string
 	reason   string
+	dialMs   uint16
 }
 
 func (r *directDialResult) set(ip, action, reason string) {
@@ -39,7 +41,21 @@ func (r *directDialResult) set(ip, action, reason string) {
 	}
 }
 
-func (r *directDialResult) details(origIP string) (string, string, string) {
+func (r *directDialResult) setDialMs(ms int64) {
+	if r == nil || ms <= 0 {
+		return
+	}
+	if ms > 65535 {
+		ms = 65535
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dialMs == 0 || uint16(ms) < r.dialMs {
+		r.dialMs = uint16(ms)
+	}
+}
+
+func (r *directDialResult) details(origIP string) (string, string, string, uint16) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ip, action := origIP, r.action
@@ -49,7 +65,25 @@ func (r *directDialResult) details(origIP string) (string, string, string) {
 	if action == "" {
 		action = "unknown"
 	}
-	return ip, action, r.reason
+	return ip, action, r.reason, r.dialMs
+}
+
+func classifyDialError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var dnsErr *stdnet.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_error"
+	}
+	var netErr stdnet.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "dial_timeout"
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return "connection_refused"
+	}
+	return "dial_error"
 }
 
 type underlyingSystemDialer interface {
@@ -320,7 +354,7 @@ func (d *guardedSystemDialer) dialHappyEyeballsTCP(
 		}
 	}
 
-	result.set(firstIP, "error", "dial_error")
+	result.set(firstIP, "error", classifyDialError(firstErr))
 	return nil, firstErr
 }
 
@@ -332,9 +366,11 @@ func (d *guardedSystemDialer) dialSingleIP(ctx context.Context, src net.Address,
 		result.set(ipStr, "reject", "safety:private_or_special_ip")
 		return nil, fmt.Errorf("destination rejected by node safety rule: private_or_special_ip (%s)", ipStr)
 	}
+	dialStart := time.Now()
 	conn, err := d.dialRawIP(ctx, src, dest, socket)
+	result.setDialMs(time.Since(dialStart).Milliseconds())
 	if err != nil {
-		result.set(ipStr, "error", "dial_error")
+		result.set(ipStr, "error", classifyDialError(err))
 		return nil, err
 	}
 	result.set(ipStr, "allow", "")

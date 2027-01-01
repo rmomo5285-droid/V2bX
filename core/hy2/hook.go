@@ -35,6 +35,7 @@ func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamSta
 		uid := 0
 		nodeID := 0
 		if l, err := limiter.GetLimiter(h.Tag); err == nil {
+			l.AddActiveConn("tcp", 1)
 			nodeID = l.NodeID
 			if v, ok := l.UserLimitInfo.Load(format.UserTag(h.Tag, authUser(stats.AuthID))); ok {
 				uid = v.(*limiter.UserLimitInfo).UID
@@ -51,6 +52,11 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 	entry, ok := h.StreamUsers.Take(stream)
 	if !ok || entry == nil || entry.stats == nil {
 		return
+	}
+	var entryTag string
+	if l, err := limiter.GetLimiter(h.Tag); err == nil {
+		l.AddActiveConn("tcp", -1)
+		entryTag = l.EntryTag
 	}
 	stats := entry.stats
 	rawTarget := stats.ReqAddr.Load()
@@ -100,6 +106,12 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 		}
 		nodeID = limit.NodeID
 	}
+	var dialMs uint16
+	if d := stats.DialMs.Load(); d > 65535 {
+		dialMs = 65535
+	} else {
+		dialMs = uint16(d)
+	}
 	event, ok := accesslog.NewDetailedEvent(nodeID, entry.uid, sourceIP, "tcp", target, accesslog.Details{
 		StartTime:      stats.InitialTime,
 		OrigDestIP:     origIP,
@@ -110,6 +122,9 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 		CoreType:       "hy2",
 		UploadBytes:    stats.Tx.Load(),
 		DownloadBytes:  stats.Rx.Load(),
+		DialMs:         dialMs,
+		CloseReason:    stats.CloseReason.Load(),
+		EntryTag:       entryTag,
 		TrafficTracked: action == "allow",
 	})
 	if ok {

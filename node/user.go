@@ -29,20 +29,14 @@ func (c *Controller) reportUserTrafficTask() error {
 	c.replayUnacknowledgedTraffic()
 	c.collectUserTraffic()
 	if len(c.pendingTraffic) > 0 {
-		if c.pushBackoff.shouldSkip() {
-			log.WithField("tag", c.tag).Debug("Skip traffic report due to API backoff")
-			return nil
-		}
 		batch := make([]panel.UserTraffic, 0, len(c.pendingTraffic))
 		for _, traffic := range c.pendingTraffic {
 			batch = append(batch, traffic)
 		}
 		err := c.apiClient.ReportUserTraffic(batch)
 		if err != nil {
-			c.pushBackoff.onFailure()
 			log.WithError(err).WithField("tag", c.tag).Info("Report user traffic failed")
 		} else {
-			c.pushBackoff.onSuccess()
 			c.pendingTraffic = nil
 			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(batch))
 		}
