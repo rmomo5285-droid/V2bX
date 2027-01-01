@@ -18,10 +18,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
-      - "**/*.go"
-      - "go.mod"
-      - "go.sum"
-      - ".github/workflows/release.yml"
+      - '.github/workflows/release.yml'
+      - '.github/build/**'
 
 permissions:
   contents: read
@@ -32,10 +30,31 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
-      skip_stress: ${{ inputs.skip_stress == true }}
+      skip_stress: ${{ inputs.skip_stress == true || github.event_name == 'pull_request' }}
+
+  fetch-geodata:
+    needs: validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download geoip.dat and geosite.dat once
+        shell: bash
+        run: |
+          mkdir -p geodata
+          for i in geoip geosite; do
+            DOWNLOAD_URL="https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/${i}.dat"
+            echo "Downloading ${DOWNLOAD_URL}..."
+            curl --fail --location --retry 3 "${DOWNLOAD_URL}" -o "geodata/${i}.dat"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: geodata
+          path: geodata/*.dat
+          if-no-files-found: error
+          retention-days: 1
 
   build:
-    needs: validation
+    needs: [validation, fetch-geodata]
     strategy:
       matrix:
         # Include amd64 on all platforms.
@@ -125,6 +144,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: true
 
       - name: Get project dependencies
         run: |
@@ -141,7 +161,7 @@ jobs:
       - name: Get other version
         if: ${{ inputs.release_tag == '' && !startsWith(github.ref, 'refs/tags/') }}
         run: |
-          echo "version=${{ github.sha }}" >> $GITHUB_ENV
+          echo "version=${{ github.sha }}" >> "$GITHUB_ENV"
       - name: Build V2bX
         run: |
           echo "version: $version"
@@ -164,6 +184,11 @@ jobs:
         run: |
           cd ./build_assets || exit 1
           mv V2bX V2bX.exe
+      - name: Download shared geodata
+        uses: actions/download-artifact@v8
+        with:
+          name: geodata
+          path: ./build_assets
       - name: Prepare to release
         run: |
           cp ${GITHUB_WORKSPACE}/README.md ./build_assets/README.md
@@ -177,14 +202,6 @@ jobs:
           cp ${GITHUB_WORKSPACE}/docs/accesslog.md ./build_assets/ACCESSLOG.md
           cp ${GITHUB_WORKSPACE}/scripts/upgrade-accesslog.sh ./build_assets/upgrade-accesslog.sh
           cp ${GITHUB_WORKSPACE}/example/*.json ./build_assets/
-          LIST=('geoip' 'geosite')
-          for i in "${LIST[@]}"
-          do
-            DOWNLOAD_URL="https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/${i}.dat"
-            FILE_NAME="${i}.dat"
-            echo -e "Downloading ${DOWNLOAD_URL}..."
-            curl --fail --location --retry 3 "${DOWNLOAD_URL}" -o ./build_assets/${FILE_NAME}
-          done
       - name: Create ZIP archive
         shell: bash
         run: |
@@ -211,9 +228,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: V2bX-${{ steps.get_filename.outputs.ASSET_NAME }}
+          retention-days: 3
           path: |
             ./V2bX-${{ steps.get_filename.outputs.ASSET_NAME }}/*
       - name: Upload release bundle artifact
+        if: inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ steps.get_filename.outputs.ASSET_NAME }}

@@ -2,11 +2,6 @@ name: Compare shared and isolated stress clients
 
 on:
   workflow_dispatch:
-  push:
-    branches: [audit/security-xboard-20261102]
-    paths:
-      - limiter/proxy_stress_process_test.go
-      - .github/workflows/stress-process-comparison.yml
 
 permissions:
   contents: read

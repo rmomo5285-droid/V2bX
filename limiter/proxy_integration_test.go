@@ -97,8 +97,9 @@ type proxyFixture struct {
 }
 
 type proxyBillingFixture struct {
-	revoked atomic.Bool
-	reports chan map[int][2]int64
+	revoked    atomic.Bool
+	reports    chan map[int][2]int64
+	routesJSON string
 }
 
 func startProxyFixture(t *testing.T, kind, target string, billing ...*proxyBillingFixture) *proxyFixture {
@@ -116,21 +117,27 @@ func startProxyFixture(t *testing.T, kind, target string, billing ...*proxyBilli
 	const uuid = "00112233-4455-6677-8899-aabbccddeeff"
 	interval := 3600
 	reportMin := int64(0)
-	if len(billing) > 0 {
-		interval = 1
-		reportMin = 100
+	routesFragment := ""
+	if len(billing) > 0 && billing[0] != nil {
+		if billing[0].reports != nil {
+			interval = 1
+			reportMin = 100
+		}
+		if billing[0].routesJSON != "" {
+			routesFragment = `,"routes":` + billing[0].routesJSON
+		}
 	}
 	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/config"):
-			fmt.Fprintf(w, `{"server_port":%d,"network":"tcp","tls":0,"base_config":{"pull_interval":%d,"push_interval":%d}}`, port, interval, interval)
+			fmt.Fprintf(w, `{"server_port":%d,"network":"tcp","tls":0,"base_config":{"pull_interval":%d,"push_interval":%d}%s}`, port, interval, interval, routesFragment)
 		case strings.HasSuffix(r.URL.Path, "/user"):
-			if len(billing) > 0 && billing[0].revoked.Load() {
+			if len(billing) > 0 && billing[0] != nil && billing[0].revoked.Load() {
 				fmt.Fprint(w, `{"users":[]}`)
 			} else {
 				fmt.Fprintf(w, `{"users":[{"id":7,"uuid":%q}]}`, uuid)
 			}
-		case strings.HasSuffix(r.URL.Path, "/push") && len(billing) > 0:
+		case strings.HasSuffix(r.URL.Path, "/push") && len(billing) > 0 && billing[0] != nil && billing[0].reports != nil:
 			var report map[int][2]int64
 			if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -329,4 +336,281 @@ func (c *vlessTestConn) Read(p []byte) (int, error) {
 		c.responseRead = true
 	}
 	return c.Conn.Read(p)
+}
+
+func startAsymmetricUDPEcho(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := append(append([]byte(nil), buf[:n]...), "RESP"...)
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+func TestHysteria2RealUDPMultiTargetAccountingAndClose(t *testing.T) {
+	limiter.Init()
+	defer limiter.AllowLoopbackForTest()()
+	udp1Addr := startAsymmetricUDPEcho(t)
+	udp2Addr := startAsymmetricUDPEcho(t)
+
+	events := testaccesslog.Start(t)
+	f := startProxyFixture(t, "hysteria2", udp1Addr)
+
+	client, err := f.newHysteriaClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpConn, err := client.UDP()
+	if err != nil {
+		_ = client.Close()
+		t.Fatal(err)
+	}
+
+	messages := []struct {
+		target string
+		data   []byte
+	}{
+		{target: udp1Addr, data: []byte("hy2-udp-t1-pkt1")},
+		{target: udp1Addr, data: []byte("hy2-udp-t1-pkt2-extra")},
+		{target: udp2Addr, data: []byte("hy2-udp-t2-pkt1")},
+		{target: udp2Addr, data: []byte("hy2-udp-t2-pkt2-longer")},
+	}
+	var wantUp, wantDown uint64
+	for _, msg := range messages {
+		if err := udpConn.Send(msg.data, msg.target); err != nil {
+			_ = udpConn.Close()
+			_ = client.Close()
+			t.Fatalf("UDP Send to %s failed: %v", msg.target, err)
+		}
+		reply, _, err := udpConn.Receive()
+		if err != nil {
+			_ = udpConn.Close()
+			_ = client.Close()
+			t.Fatalf("UDP Receive for %s failed: %v", msg.target, err)
+		}
+		expected := append(append([]byte(nil), msg.data...), "RESP"...)
+		if !bytes.Equal(reply, expected) {
+			_ = udpConn.Close()
+			_ = client.Close()
+			t.Fatalf("unexpected UDP reply for %s: got %q want %q", msg.target, reply, expected)
+		}
+		wantUp += uint64(len(msg.data))
+		wantDown += uint64(len(expected))
+	}
+
+	_ = udpConn.Close()
+	_ = client.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rows, err := f.backend.GetUserTrafficSlice(f.tag, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 1 && rows[0].UID == 7 && uint64(rows[0].Upload) >= wantUp && uint64(rows[0].Download) >= wantDown {
+			if uint64(rows[0].Upload) != wantUp || uint64(rows[0].Download) != wantDown {
+				t.Fatalf("unexpected UDP byte counters: got up=%d down=%d want up=%d down=%d",
+					rows[0].Upload, rows[0].Download, wantUp, wantDown)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing UDP traffic accounting (want up=%d down=%d): %+v", wantUp, wantDown, rows)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	eventDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case e := <-events:
+			if e.Network != "udp" {
+				continue
+			}
+			if e.UserID != 7 || e.Action != "allow" || e.TrafficTracked != 1 ||
+				e.UploadBytes != wantUp || e.DownloadBytes != wantDown || e.UDPTargets < 2 {
+				t.Fatalf("unexpected UDP accesslog event: %+v (want up=%d down=%d targets>=2)", e, wantUp, wantDown)
+			}
+			return
+		case <-eventDeadline:
+			t.Fatal("timed out waiting for UDP accesslog event")
+		}
+	}
+}
+
+func TestProxyAbruptRSTAndRecovery(t *testing.T) {
+	limiter.Init()
+	defer limiter.AllowLoopbackForTest()()
+	echo, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+		}
+	}()
+
+	for _, kind := range []string{"xray", "hysteria2"} {
+		t.Run(kind, func(t *testing.T) {
+			f := startProxyFixture(t, kind, echo.Addr().String())
+			const clients = 24
+			var wg sync.WaitGroup
+			wg.Add(clients)
+			payload := bytes.Repeat([]byte("R"), 256)
+			for i := 0; i < clients; i++ {
+				go func() {
+					defer wg.Done()
+					conn, err := f.dial()
+					if err != nil {
+						return
+					}
+					_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+					_, _ = conn.Write(payload)
+					buf := make([]byte, 1)
+					_, _ = conn.Read(buf)
+					if vc, ok := conn.(*vlessTestConn); ok {
+						if tc, ok := vc.Conn.(*net.TCPConn); ok {
+							_ = tc.SetLinger(0)
+						}
+					}
+					_ = conn.Close()
+				}()
+			}
+			wg.Wait()
+
+			l, err := limiter.GetLimiter(f.tag)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				tcp, _ := l.ActiveConnCounts()
+				if tcp == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("active TCP conn leak after abrupt RST: tcp=%d", tcp)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			// Verify the listener still serves healthy traffic after abrupt resets.
+			conn, err := f.dial()
+			if err != nil {
+				t.Fatalf("post-RST dial failed: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			check := []byte("post-rst-health-check")
+			if _, err := conn.Write(check); err != nil {
+				t.Fatalf("post-RST write failed: %v", err)
+			}
+			reply := make([]byte, len(check))
+			if _, err := io.ReadFull(conn, reply); err != nil {
+				t.Fatalf("post-RST read failed: %v", err)
+			}
+			if !bytes.Equal(reply, check) {
+				t.Fatalf("post-RST echo mismatch: got %q want %q", reply, check)
+			}
+		})
+	}
+}
+
+func TestProxyPanelPortRuleBlocking(t *testing.T) {
+	limiter.Init()
+	defer limiter.AllowLoopbackForTest()()
+	startEcho := func() (net.Listener, int) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+			}
+		}()
+		return ln, ln.Addr().(*net.TCPAddr).Port
+	}
+	allowedLn, _ := startEcho()
+	blockedLn, blockedPort := startEcho()
+
+	for _, kind := range []string{"xray", "hysteria2"} {
+		t.Run(kind, func(t *testing.T) {
+			events := testaccesslog.Start(t)
+			routes := fmt.Sprintf(`[{"id":1,"action":"block_port","match":[%d]}]`, blockedPort)
+			f := startProxyFixture(t, kind, blockedLn.Addr().String(), &proxyBillingFixture{routesJSON: routes})
+
+			// Blocked port must not echo data back.
+			conn, err := f.dial()
+			if err == nil {
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				_, wErr := conn.Write([]byte("blocked-port-probe"))
+				if wErr == nil {
+					buf := make([]byte, len("blocked-port-probe"))
+					n, rErr := io.ReadFull(conn, buf)
+					if rErr == nil && n > 0 {
+						_ = conn.Close()
+						t.Fatalf("blocked port %d unexpectedly echoed %q", blockedPort, buf[:n])
+					}
+				}
+				_ = conn.Close()
+			}
+
+			eventDeadline := time.After(3 * time.Second)
+			foundReject := false
+			for !foundReject {
+				select {
+				case e := <-events:
+					if e.UserID == 7 && e.Action == "reject" && e.RejectReason == "panel_port" {
+						foundReject = true
+					}
+				case <-eventDeadline:
+					t.Fatalf("timed out waiting for panel_port reject event for %s", kind)
+				}
+			}
+
+			// Allowed port must continue to succeed.
+			f.target = allowedLn.Addr().String()
+			allowedConn, err := f.dial()
+			if err != nil {
+				t.Fatalf("allowed port dial failed: %v", err)
+			}
+			defer allowedConn.Close()
+			_ = allowedConn.SetDeadline(time.Now().Add(3 * time.Second))
+			msg := []byte("allowed-port-ok")
+			if _, err := allowedConn.Write(msg); err != nil {
+				t.Fatalf("allowed port write failed: %v", err)
+			}
+			reply := make([]byte, len(msg))
+			if _, err := io.ReadFull(allowedConn, reply); err != nil {
+				t.Fatalf("allowed port read failed: %v", err)
+			}
+			if !bytes.Equal(reply, msg) {
+				t.Fatalf("allowed port echo mismatch: got %q want %q", reply, msg)
+			}
+		})
+	}
 }

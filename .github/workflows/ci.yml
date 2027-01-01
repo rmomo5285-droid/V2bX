@@ -3,8 +3,27 @@ name: Go validation
 on:
   push:
     branches: ['**']
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  schedule:
+    - cron: '0 20 * * *'
   workflow_dispatch:
+    inputs:
+      skip_stress:
+        description: Skip 2-vCPU and 1C1G localhost stress steps
+        type: boolean
+        required: false
+        default: false
+      run_memory_soak:
+        description: Run 180s natural memory recovery soak test
+        type: boolean
+        required: false
+        default: false
   workflow_call:
     inputs:
       source_ref:
@@ -16,10 +35,15 @@ on:
         type: boolean
         required: false
         default: false
+      run_memory_soak:
+        description: Run 180s natural memory recovery soak test
+        type: boolean
+        required: false
+        default: false
     outputs:
       source_sha:
         description: Commit that passed validation
-        value: ${{ jobs.validate.outputs.source_sha }}
+        value: ${{ jobs.fast-checks.outputs.source_sha }}
 
 permissions:
   contents: read
@@ -28,15 +52,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GOEXPERIMENT: jsonv2
+  GOFLAGS: -tags=xray,hysteria2
+
 jobs:
-  validate:
+  fast-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
-    env:
-      GOEXPERIMENT: jsonv2
-      GOFLAGS: -tags=xray,hysteria2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,14 +82,78 @@ jobs:
             exit 1
           fi
           git diff --check
+      - name: Run vet
+        run: go vet ./...
+      - name: Cross-platform build smoke
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for target in linux/amd64 linux/arm64 windows/amd64 freebsd/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "::group::Build $os/$arch"
+            GOOS="$os" GOARCH="$arch" go build -o /dev/null .
+            echo "::endgroup::"
+          done
       - name: Run full test suite
-        run: go test ./...
+        run: go test -count=1 ./...
       - name: Verify authenticated Hysteria UDP forwarding policy
-        run: go test github.com/apernet/hysteria/core/v2/server
+        run: go test -count=1 github.com/apernet/hysteria/core/v2/server
+      - name: Verify upgrade and rollback
+        run: |
+          bash -n scripts/upgrade-accesslog.sh
+          sudo env PATH="$PATH" bash scripts/tests/upgrade-accesslog-test.sh
+          bash -n scripts/upgrade-security.sh
+          bash -n scripts/mitigate-mptcp.sh
+          python3 scripts/tests/upgrade-security-test.py
+          bash -n scripts/update-security.sh
+          python3 scripts/tests/update-security-test.py
+
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Run focused race suite
-        run: go test -race ./api/panel ./common/counter ./common/task ./common/accesslog ./common/rate ./conf ./core ./limiter ./node ./core/hy2 ./core/xray ./core/xray/app/dispatcher github.com/apernet/hysteria/core/v2/server
+        run: >-
+          go test -count=1 -race
+          ./api/panel
+          ./common/counter
+          ./common/task
+          ./common/accesslog
+          ./common/rate
+          ./common/telemetry
+          ./common/sysmon
+          ./common/sockbuf
+          ./conf
+          ./core
+          ./limiter
+          ./node
+          ./core/hy2
+          ./core/xray
+          ./core/xray/app/dispatcher
+          github.com/apernet/hysteria/core/v2/server
+
+  stress-short:
+    if: ${{ !inputs.skip_stress }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Run bounded localhost proxy stress
-        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -76,7 +165,6 @@ jobs:
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-stress.json
         run: go test -count=1 -timeout 3m -run '^TestProxyStress$' -v ./limiter
       - name: Run 128-client persistent burst and paced churn
-        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -86,7 +174,6 @@ jobs:
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-stress-burst.json
         run: go test -count=1 -timeout 3m -run '^TestProxyStress$' -v ./limiter
       - name: Repeat paced Hysteria2 churn without restarting the node
-        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -96,8 +183,70 @@ jobs:
           V2BX_STRESS_ROUNDS: '5'
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-churn-repeat.json
         run: go test -count=1 -timeout 3m -run '^TestProxyStress/hysteria2/churn$' -v ./limiter
+      - name: Run 1C1G constrained VPS simulation
+        env:
+          GOMAXPROCS: '1'
+          GOMEMLIMIT: '400MiB'
+          V2BX_STRESS_ISOLATE_CLIENTS: '1'
+          V2BX_STRESS: '1'
+          V2BX_STRESS_SECONDS: '3'
+          V2BX_STRESS_CONCURRENCY: '32'
+          V2BX_STRESS_IDLE_SECONDS: '5'
+          V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-stress-1c1g.json
+        run: go test -count=1 -timeout 3m -run '^TestProxyStress$' -v ./limiter
+      - name: Write stress summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, os
+          files = sorted(glob.glob("proxy-stress*.json") + glob.glob("proxy-churn-repeat.json"))
+          if not files:
+              print("No stress report JSON files found.")
+              raise SystemExit(0)
+          print("### Localhost Proxy Stress Summary")
+          print("")
+          print("| Report | Core / Mode | Round | Conc | Mbps/dir | RPS | Failures | Exact | Peak Heap (MiB) | Goroutines (B/P/A) |")
+          print("| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | --- |")
+          for path in files:
+              with open(path, encoding="utf-8") as f:
+                  data = json.load(f)
+              rows = data if isinstance(data, list) else data.get("results", [data])
+              for r in rows:
+                  mbps = r.get("payload_mbps_per_direction", 0)
+                  rps = r.get("requests_per_second", 0)
+                  peak_mib = r.get("peak_heap_bytes", 0) / (1024 * 1024)
+                  gb = r.get("goroutines_before", 0)
+                  gp = r.get("peak_goroutines", 0)
+                  ga = r.get("goroutines_after_settle", 0)
+                  exact = "OK" if r.get("accounting_exact") else "DIFF"
+                  print(f"| `{os.path.basename(path)}` | `{r.get('core','')}/{r.get('mode','')}` | {r.get('round',1)} | {r.get('concurrency',0)} | {mbps:.1f} | {rps:.1f} | {r.get('failures',0)} | {exact} | {peak_mib:.1f} | {gb}/{gp}/{ga} |")
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-proxy-stress
+          retention-days: 14
+          path: |
+            proxy-stress.json
+            proxy-stress-burst.json
+            proxy-churn-repeat.json
+            proxy-stress-1c1g.json
+          if-no-files-found: warn
+
+  memory-soak:
+    if: ${{ !inputs.skip_stress && (github.event_name == 'workflow_call' || github.event_name == 'schedule' || github.ref == 'refs/heads/master' || inputs.run_memory_soak == true) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Observe natural memory recovery with nodes running
-        if: ${{ !inputs.skip_stress }}
         env:
           GOMAXPROCS: '2'
           V2BX_STRESS_ISOLATE_CLIENTS: '1'
@@ -107,24 +256,32 @@ jobs:
           V2BX_STRESS_IDLE_SECONDS: '180'
           V2BX_STRESS_REPORT: ${{ github.workspace }}/proxy-memory-natural.json
         run: go test -count=1 -timeout 12m -run '^TestProxyStress$/.*/churn$' -v ./limiter
+      - name: Write memory soak summary
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          path = "proxy-memory-natural.json"
+          if not os.path.exists(path):
+              print("No memory soak report found.")
+              raise SystemExit(0)
+          with open(path, encoding="utf-8") as f:
+              data = json.load(f)
+          rows = data if isinstance(data, list) else data.get("results", [data])
+          print("### Natural Memory Recovery (180s Idle)")
+          print("")
+          print("| Core / Mode | Failures | Exact | Stage | Heap Alloc (MiB) | RSS (MiB) | Goroutines |")
+          print("| --- | ---: | :---: | --- | ---: | ---: | ---: |")
+          for r in rows:
+              exact = "OK" if r.get("accounting_exact") else "DIFF"
+              for s in r.get("memory_snapshots", []):
+                  print(f"| `{r.get('core','')}/{r.get('mode','')}` | {r.get('failures',0)} | {exact} | `{s.get('stage','')}` | {s.get('heap_alloc_bytes',0)/(1024*1024):.1f} | {s.get('rss_bytes',0)/(1024*1024):.1f} | {s.get('goroutines',0)} |")
+          PY
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: linux-proxy-stress
-          path: |
-            proxy-stress.json
-            proxy-stress-burst.json
-            proxy-churn-repeat.json
-            proxy-memory-natural.json
+          name: linux-proxy-memory-soak
+          retention-days: 14
+          path: proxy-memory-natural.json
           if-no-files-found: warn
-      - name: Verify upgrade and rollback
-        run: |
-          bash -n scripts/upgrade-accesslog.sh
-          sudo env PATH="$PATH" bash scripts/tests/upgrade-accesslog-test.sh
-          bash -n scripts/upgrade-security.sh
-          bash -n scripts/mitigate-mptcp.sh
-          python3 scripts/tests/upgrade-security-test.py
-          bash -n scripts/update-security.sh
-          python3 scripts/tests/update-security-test.py
-      - name: Run vet
-        run: go vet ./...

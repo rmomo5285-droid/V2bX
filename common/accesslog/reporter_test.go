@@ -206,3 +206,44 @@ func TestConfigAndEventValidation(t *testing.T) {
 		t.Fatal("oversize host accepted")
 	}
 }
+
+func TestReporter503BackpressureNonBlockingAndRecovery(t *testing.T) {
+	var fail503 atomic.Bool
+	fail503.Store(true)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fail503.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, "overloaded")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s.Close()
+
+	c := testConfig(s.URL)
+	c.QueueCapacity = 16
+	c.QueueMaxBytes = 64 * 1024
+	c.BatchSize = 8
+	cfg, err := c.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newReporter(cfg, "")
+	defer r.Close()
+
+	start := time.Now()
+	for i := 0; i < 200; i++ {
+		r.Try(event(t))
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("producer blocked under 503 backpressure: %v", elapsed)
+	}
+
+	awaitStats(t, r, func(st Stats) bool { return st.Dropped > 0 && st.Failed > 0 })
+
+	fail503.Store(false)
+	for i := 0; i < 5; i++ {
+		r.Try(event(t))
+	}
+	awaitStats(t, r, func(st Stats) bool { return st.Sent > 0 })
+}
