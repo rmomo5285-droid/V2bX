@@ -182,7 +182,10 @@ func xrayNetworkName(n net.Network) string {
 }
 
 func isBlockedOutbound(outTag string, selected proxy.Outbound) bool {
-	if strings.EqualFold(outTag, "block") {
+	tag := strings.ToLower(strings.TrimSpace(outTag))
+	if tag == "block" || tag == "reject" ||
+		strings.HasPrefix(tag, "block-") || strings.HasPrefix(tag, "block_") ||
+		strings.HasPrefix(tag, "reject-") || strings.HasPrefix(tag, "reject_") {
 		return true
 	}
 	if selected == nil {

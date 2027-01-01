@@ -510,6 +510,14 @@ func (io *udpIOImpl) CheckUDPPacket(sessionID uint32, reqAddr string, payload []
 	return nil
 }
 
+func (io *udpIOImpl) RecordUDPTarget(sessionID uint32, reqAddr string) {
+	if hook, ok := io.RequestHook.(interface {
+		RecordUDPTarget(authID string, sessionID uint32, reqAddr string)
+	}); ok {
+		hook.RecordUDPTarget(io.AuthID, sessionID, reqAddr)
+	}
+}
+
 type udpEventLoggerImpl struct {
 	Conn        *quic.Conn
 	AuthID      string

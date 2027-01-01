@@ -51,8 +51,9 @@ type udpSessionEntry struct {
 	connLock sync.Mutex
 	closed   bool
 
-	tx atomic.Uint64
-	rx atomic.Uint64
+	tx         atomic.Uint64
+	rx         atomic.Uint64
+	lastTarget string
 
 	aclCache map[string]error
 }
@@ -164,6 +165,14 @@ func (e *udpSessionEntry) write(dfMsg *protocol.UDPMessage) (int, error) {
 		n, err := e.conn.WriteTo(dfMsg.Data, addr)
 		if err == nil && n > 0 {
 			e.tx.Add(uint64(n))
+			if addr != e.lastTarget {
+				e.lastTarget = addr
+				if recorder, ok := e.IO.(interface {
+					RecordUDPTarget(uint32, string)
+				}); ok {
+					recorder.RecordUDPTarget(e.ID, addr)
+				}
+			}
 		}
 		return n, err
 	}
@@ -231,6 +240,7 @@ func (e *udpSessionEntry) initConn(firstAddr, addr string) error {
 	}
 
 	e.conn = conn
+	e.lastTarget = addr
 
 	if firstAddr != addr {
 		// Hook changed the address, enable address override
