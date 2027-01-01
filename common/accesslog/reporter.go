@@ -127,7 +127,9 @@ func NewDetailedEvent(nodeID, uid int, source, network, target string, d Details
 	durationMs := d.DurationMs
 	var startedAt string
 	if !d.StartTime.IsZero() {
-		startedAt = d.StartTime.UTC().Format("2006-01-02 15:04:05")
+		if defaultIncludeStartedAt.Load() {
+			startedAt = d.StartTime.UTC().Format("2006-01-02 15:04:05")
+		}
 		if durationMs == 0 {
 			if elapsed := time.Since(d.StartTime).Milliseconds(); elapsed > 0 {
 				if elapsed > 4294967295 {
@@ -188,28 +190,76 @@ type Stats struct {
 	Accepted    uint64    `json:"accepted"`
 	Sent        uint64    `json:"sent"`
 	Dropped     uint64    `json:"dropped"`
+	Filtered    uint64    `json:"filtered,omitempty"`
 	Failed      uint64    `json:"failed"`
 	Uncertain   uint64    `json:"uncertain"`
 	LastSuccess time.Time `json:"last_success"`
 	LastStatus  int       `json:"last_http_status"`
 }
 
+const maxProbeDurationMs = 30000
+
+var defaultProbeDomains = []string{
+	"www.gstatic.com",
+	"gstatic.com",
+	"connectivitycheck.gstatic.com",
+	"connectivitycheck.android.com",
+	"cp.cloudflare.com",
+	"captive.apple.com",
+	"clients1.google.com",
+	"clients3.google.com",
+	"clients4.google.com",
+	"www.msftconnecttest.com",
+	"www.msftncsi.com",
+	"dns.msftncsi.com",
+	"detectportal.firefox.com",
+	"nmcheck.gnome.org",
+	"network-test.debian.org",
+	"ping.archlinux.org",
+	"connect.rom.miui.com",
+	"connectivitycheck.platform.hicloud.com",
+	"wifi.vivo.com.cn",
+}
+
+func buildProbeDomainSet(cfg Config) map[string]struct{} {
+	if cfg.KeepProbeLogs {
+		return nil
+	}
+	base := defaultProbeDomains
+	if len(cfg.ProbeDomains) > 0 {
+		base = cfg.ProbeDomains
+	}
+	set := make(map[string]struct{}, len(base)+len(cfg.ExtraProbeDomains))
+	for _, list := range [][]string{base, cfg.ExtraProbeDomains} {
+		for _, raw := range list {
+			h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+			if h != "" {
+				set[h] = struct{}{}
+			}
+		}
+	}
+	return set
+}
+
 type Reporter struct {
-	cfg        Config
-	queue      chan Event
-	mu         sync.Mutex
-	stats      Stats
-	closed     bool
-	stop       chan struct{}
-	done       chan struct{}
-	cancel     context.CancelFunc
-	ctx        context.Context
-	client     *http.Client
-	statusPath string
+	cfg          Config
+	probeDomains map[string]struct{}
+	filtered     atomic.Uint64
+	queue        chan Event
+	mu           sync.Mutex
+	stats        Stats
+	closed       bool
+	stop         chan struct{}
+	done         chan struct{}
+	cancel       context.CancelFunc
+	ctx          context.Context
+	client       *http.Client
+	statusPath   string
 }
 
 var active atomic.Pointer[Reporter]
 var defaultEntryTag atomic.Value
+var defaultIncludeStartedAt atomic.Bool
 
 func Configure(cfg Config, statusPath string) error {
 	cfg, err := cfg.Prepare()
@@ -217,6 +267,7 @@ func Configure(cfg Config, statusPath string) error {
 		return err
 	}
 	defaultEntryTag.Store(sanitizeToken(cfg.EntryTag, 32))
+	defaultIncludeStartedAt.Store(cfg.IncludeStartedAt)
 	var next *Reporter
 	if cfg.Enabled {
 		next = newReporter(cfg, statusPath)
@@ -257,7 +308,7 @@ func Shutdown() {
 func newReporter(cfg Config, statusPath string) *Reporter {
 	ctx, cancel := context.WithCancel(context.Background())
 	timeout, _ := time.ParseDuration(cfg.RequestTimeout)
-	r := &Reporter{cfg: cfg, queue: make(chan Event, cfg.QueueCapacity), stop: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel, statusPath: statusPath,
+	r := &Reporter{cfg: cfg, probeDomains: buildProbeDomainSet(cfg), queue: make(chan Event, cfg.QueueCapacity), stop: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel, statusPath: statusPath,
 		client: &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil, MaxIdleConns: 1, MaxIdleConnsPerHost: 1, MaxConnsPerHost: 1, IdleConnTimeout: 60 * time.Second, TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: timeout},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	r.stats.Enabled = true
@@ -271,8 +322,37 @@ func eventBytes(e Event) int {
 		len(e.CloseReason) + len(e.EntryTag)
 }
 
+func (r *Reporter) shouldDropProbe(e Event) bool {
+	if r.cfg.KeepProbeLogs || len(r.probeDomains) == 0 {
+		return false
+	}
+	if e.Action != "allow" {
+		return false
+	}
+	if e.DestPort != 80 && e.DestPort != 443 {
+		return false
+	}
+	if e.DurationMs > maxProbeDurationMs {
+		return false
+	}
+	maxBytes := r.cfg.ProbeMaxBytes
+	if maxBytes == 0 {
+		maxBytes = 65536
+	}
+	if e.UploadBytes > maxBytes || e.DownloadBytes > maxBytes-e.UploadBytes {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(e.Host, "."))
+	_, hit := r.probeDomains[host]
+	return hit
+}
+
 // Try never waits for network I/O. Limits include both queue count and bytes.
 func (r *Reporter) Try(e Event) bool {
+	if r.shouldDropProbe(e) {
+		r.filtered.Add(1)
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	size := eventBytes(e)
@@ -295,6 +375,7 @@ func (r *Reporter) Snapshot() Stats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s := r.stats
+	s.Filtered = r.filtered.Load()
 	s.QueueDepth = len(r.queue)
 	s.UpdatedAt = time.Now().UTC()
 	return s

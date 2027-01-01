@@ -209,6 +209,16 @@ func (o *defaultOutbound) UDP(info *RequestInfo, reqAddr string) (UDPConn, error
 	if err != nil {
 		return nil, err
 	}
+	for _, size := range []int{1 << 20, 512 << 10} {
+		if conn.SetReadBuffer(size) == nil {
+			break
+		}
+	}
+	for _, size := range []int{1 << 20, 512 << 10} {
+		if conn.SetWriteBuffer(size) == nil {
+			break
+		}
+	}
 	return &defaultUDPConn{conn}, nil
 }
 

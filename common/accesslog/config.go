@@ -35,6 +35,11 @@ type Config struct {
 	TelemetryTable    string
 	TelemetryEndpoint string
 	EntryTag          string
+	KeepProbeLogs     bool     // default false: drop small allow 80/443 <=30s probe logs
+	ProbeMaxBytes     uint64   // default 65536 (64 KiB)
+	ProbeDomains      []string // optional override of built-in probe domain list
+	ExtraProbeDomains []string // optional domains appended to probe domain list
+	IncludeStartedAt  bool     // default false: omit started_at (ClickHouse stores NULL)
 }
 
 // ForTelemetry preserves the existing transport and credentials, deriving a
@@ -165,6 +170,9 @@ func (c Config) Prepare() (Config, error) {
 	}
 	if c.FlushInterval == "" {
 		c.FlushInterval = "15s"
+	}
+	if c.ProbeMaxBytes == 0 {
+		c.ProbeMaxBytes = 65536
 	}
 	if c.RequestTimeout == "" {
 		c.RequestTimeout = "10s"

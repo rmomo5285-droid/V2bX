@@ -5,7 +5,7 @@ package telemetry
 import "time"
 
 type Event struct {
-	EventID             string `json:"event_id"`
+	EventID             string `json:"event_id,omitempty"`
 	EventType           string `json:"event_type"`
 	Time                string `json:"time"`
 	NodeID              int    `json:"node_id"`

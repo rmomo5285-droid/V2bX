@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/InazumaV/V2bX/api/panel"
+	"github.com/InazumaV/V2bX/common/sockbuf"
 	"github.com/InazumaV/V2bX/conf"
 	certloader "github.com/InazumaV/V2bX/node"
 	"github.com/apernet/hysteria/core/v2/server"
@@ -149,6 +150,8 @@ func (n *Hysteria2node) getConn(info *panel.NodeInfo, config *conf.Options) (net
 	if err != nil {
 		return nil, err
 	}
+	// Raise the shared QUIC listener buffer before wrapping with salamander obfs.
+	sockbuf.TuneUDPConn(conn, 8<<20)
 	switch strings.ToLower(info.Hysteria2.ObfsType) {
 	case "", "plain":
 		return conn, nil

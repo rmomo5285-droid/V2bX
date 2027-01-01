@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/InazumaV/V2bX/common/sockbuf"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -385,6 +386,7 @@ func (d *guardedSystemDialer) dialRawIP(ctx context.Context, src net.Address, de
 	// Preserve outer *net.PacketConnWrapper pointer for xray-core freedom Cone UDP
 	// while enforcing post-resolution safety checks on subsequent WriteTo targets.
 	if wrapper, ok := conn.(*net.PacketConnWrapper); ok && wrapper.PacketConn != nil {
+		sockbuf.TuneUDPConn(wrapper.PacketConn, 1<<20)
 		wrapper.PacketConn = &guardedPacketConn{PacketConn: wrapper.PacketConn}
 	}
 	return conn, nil

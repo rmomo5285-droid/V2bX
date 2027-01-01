@@ -3,7 +3,6 @@ package node
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"sync"
 	"time"
 
@@ -72,7 +71,6 @@ func (c *Controller) recordCollectedTraffic(traffic []panel.UserTraffic) {
 			if t.UID <= 0 || t.Upload < 0 || t.Download < 0 || t.Upload+t.Download == 0 {
 				continue
 			}
-			e.EventID = fmt.Sprintf("%s:%d:%d", e.InstanceID, e.Sequence, t.UID)
 			e.UserID = t.UID
 			e.UploadBytes = uint64(t.Upload)
 			e.DownloadBytes = uint64(t.Download)
@@ -112,7 +110,6 @@ func (c *Controller) recordXboardResult(err error, instance string, sequence uin
 		return
 	} // Legacy recovery files have no usage identity.
 	e.EventType = "xboard"
-	e.EventID = fmt.Sprintf("%s:ack:%d:%d", e.InstanceID, e.Sequence, time.Now().UnixNano())
 	e.XboardStatus = "unconfirmed"
 	if err == nil {
 		e.XboardStatus = "confirmed"
@@ -152,7 +149,6 @@ func (c *Controller) telemetryHeartbeat() error {
 	e.SavedScanError = c.telemetry.savedScanError
 	c.telemetry.mu.Unlock()
 	e.EventType = "heartbeat"
-	e.EventID = fmt.Sprintf("%s:health:%d", e.InstanceID, time.Now().UnixNano())
 	stats := accesslog.Snapshot()
 	if stats.Enabled {
 		e.LogEnabled = 1
