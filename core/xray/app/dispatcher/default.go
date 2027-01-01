@@ -840,7 +840,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 			var dialMs uint16
 			var dial *directDialResult
 			if _, direct := selected.(*freedom.Handler); direct {
-				dial = &directDialResult{outbound: ob}
+				dial = &directDialResult{outbound: ob, limiter: l}
 				ctx = context.WithValue(ctx, directDialKey{}, dial)
 			}
 			l.AddActiveConn(network, 1)

@@ -25,6 +25,7 @@ type directDialKey struct{}
 type directDialResult struct {
 	mu       sync.Mutex
 	outbound *session.Outbound
+	limiter  *limiter.Limiter
 	ip       string
 	action   string
 	reason   string
@@ -153,14 +154,21 @@ func (d *guardedSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		return nil, errors.New("no addresses for direct outbound destination")
 	}
 
-	ordered := interleaveAddressFamilies(safeAddrs)
+	allowedAddrs, firstPanelBlocked := filterAllowedPanelAddrs(result.limiter, safeAddrs)
+	if len(allowedAddrs) == 0 {
+		ipStr := firstPanelBlocked.Unmap().String()
+		result.set(ipStr, "reject", "panel_ip")
+		return nil, fmt.Errorf("destination rejected by panel IP rule: %s", ipStr)
+	}
+
+	ordered := interleaveAddressFamilies(allowedAddrs)
 	if len(ordered) == 1 || dest.Network != net.Network_TCP {
 		var firstErr error
 		var firstIP string
 		for _, addr := range ordered {
 			ipDest := dest
 			ipDest.Address = net.IPAddress(addr.AsSlice())
-			conn, dialErr := d.dialRawIP(ctx, src, ipDest, socket)
+			conn, dialErr := d.dialRawIP(ctx, src, ipDest, socket, result.limiter)
 			ipStr := addr.String()
 			if dialErr == nil {
 				result.set(ipStr, "allow", "")
@@ -224,6 +232,23 @@ func filterSafeResolvedAddrs(addrs []netip.Addr) (safe []netip.Addr, firstUnsafe
 		}
 	}
 	return safe, firstUnsafe
+}
+
+func filterAllowedPanelAddrs(l *limiter.Limiter, addrs []netip.Addr) (allowed []netip.Addr, firstBlocked netip.Addr) {
+	if l == nil || !l.HasIPRules() {
+		return addrs, netip.Addr{}
+	}
+	allowed = make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		if l.CheckResolvedIPRule(addr.AsSlice()) {
+			if !firstBlocked.IsValid() {
+				firstBlocked = addr
+			}
+			continue
+		}
+		allowed = append(allowed, addr)
+	}
+	return allowed, firstBlocked
 }
 
 // interleaveAddressFamilies alternates IPv6 and IPv4 candidates (RFC 6555)
@@ -293,7 +318,7 @@ func (d *guardedSystemDialer) dialHappyEyeballsTCP(
 		ipDest.Address = net.IPAddress(addr.AsSlice())
 		ipStr := addr.String()
 		go func() {
-			conn, err := d.dialRawIP(raceCtx, src, ipDest, socket)
+			conn, err := d.dialRawIP(raceCtx, src, ipDest, socket, result.limiter)
 			resCh <- attemptResult{conn: conn, ip: ipStr, err: err}
 		}()
 	}
@@ -367,8 +392,12 @@ func (d *guardedSystemDialer) dialSingleIP(ctx context.Context, src net.Address,
 		result.set(ipStr, "reject", "safety:private_or_special_ip")
 		return nil, fmt.Errorf("destination rejected by node safety rule: private_or_special_ip (%s)", ipStr)
 	}
+	if result.limiter != nil && result.limiter.CheckResolvedIPRule(addr.AsSlice()) {
+		result.set(ipStr, "reject", "panel_ip")
+		return nil, fmt.Errorf("destination rejected by panel IP rule: %s", ipStr)
+	}
 	dialStart := time.Now()
-	conn, err := d.dialRawIP(ctx, src, dest, socket)
+	conn, err := d.dialRawIP(ctx, src, dest, socket, result.limiter)
 	result.setDialMs(time.Since(dialStart).Milliseconds())
 	if err != nil {
 		result.set(ipStr, "error", classifyDialError(err))
@@ -378,7 +407,7 @@ func (d *guardedSystemDialer) dialSingleIP(ctx context.Context, src net.Address,
 	return conn, nil
 }
 
-func (d *guardedSystemDialer) dialRawIP(ctx context.Context, src net.Address, dest net.Destination, socket *internet.SocketConfig) (net.Conn, error) {
+func (d *guardedSystemDialer) dialRawIP(ctx context.Context, src net.Address, dest net.Destination, socket *internet.SocketConfig, l *limiter.Limiter) (net.Conn, error) {
 	conn, err := d.base.Dial(ctx, src, dest, socket)
 	if err != nil {
 		return nil, err
@@ -387,13 +416,14 @@ func (d *guardedSystemDialer) dialRawIP(ctx context.Context, src net.Address, de
 	// while enforcing post-resolution safety checks on subsequent WriteTo targets.
 	if wrapper, ok := conn.(*net.PacketConnWrapper); ok && wrapper.PacketConn != nil {
 		sockbuf.TuneUDPConn(wrapper.PacketConn, 1<<20)
-		wrapper.PacketConn = &guardedPacketConn{PacketConn: wrapper.PacketConn}
+		wrapper.PacketConn = &guardedPacketConn{PacketConn: wrapper.PacketConn, limiter: l}
 	}
 	return conn, nil
 }
 
 type guardedPacketConn struct {
 	stdnet.PacketConn
+	limiter *limiter.Limiter
 }
 
 func (g *guardedPacketConn) WriteTo(p []byte, addr stdnet.Addr) (int, error) {
@@ -401,6 +431,9 @@ func (g *guardedPacketConn) WriteTo(p []byte, addr stdnet.Addr) (int, error) {
 	case *stdnet.UDPAddr:
 		if ip, ok := netip.AddrFromSlice(a.IP); ok && limiter.IsUnsafeAddr(ip) {
 			return 0, &limiter.DestinationSafetyError{Reason: "private_or_special_ip", Target: a.String()}
+		}
+		if g.limiter != nil && g.limiter.CheckResolvedIPRule(a.IP) {
+			return 0, fmt.Errorf("destination rejected by panel IP rule: %s", a.String())
 		}
 	default:
 		if addr != nil {

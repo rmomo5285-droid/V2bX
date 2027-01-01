@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/InazumaV/V2bX/api/panel"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -162,4 +163,115 @@ func TestGuardedPacketConnBlocksMultiTargetUDPMetadataWrite(t *testing.T) {
 	if raw.writes != 1 {
 		t.Fatalf("underlying UDP writes = %d, want 1", raw.writes)
 	}
+}
+
+func TestGuardedSystemDialerRejectsDomainResolvingToPanelBlockedIP(t *testing.T) {
+	l := &limiter.Limiter{}
+	if err := l.UpdateRule(&panel.Rules{IPCIDRs: []string{"93.184.216.0/24"}}); err != nil {
+		t.Fatalf("UpdateRule failed: %v", err)
+	}
+
+	t.Run("all resolved IPs blocked", func(t *testing.T) {
+		called := false
+		d := &guardedSystemDialer{
+			lookup: func(_ context.Context, _ string, _ net.Address) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			},
+			base: &stubUnderlyingDialer{
+				onDial: func(context.Context, net.Destination) (net.Conn, error) {
+					called = true
+					return nil, errors.New("should not dial")
+				},
+			},
+		}
+
+		ctx, res := directTestContext()
+		res.limiter = l
+		conn, err := d.Dial(ctx, nil, net.TCPDestination(net.ParseAddress("blocked.example.com"), 443), nil)
+		if conn != nil {
+			_ = conn.Close()
+			t.Fatal("expected nil conn for panel-blocked resolved IP")
+		}
+		if err == nil {
+			t.Fatal("expected error for panel-blocked resolved IP")
+		}
+		if called {
+			t.Fatal("underlying dialer was invoked for panel-blocked IP")
+		}
+		gotIP, gotAction, gotReason, _ := res.details("")
+		if gotIP != "93.184.216.34" || gotAction != "reject" || gotReason != "panel_ip" {
+			t.Fatalf("unexpected reject details: ip=%q action=%q reason=%q", gotIP, gotAction, gotReason)
+		}
+	})
+
+	t.Run("falls back to allowed public IP", func(t *testing.T) {
+		var dialed []string
+		d := &guardedSystemDialer{
+			lookup: func(_ context.Context, _ string, _ net.Address) ([]netip.Addr, error) {
+				return []netip.Addr{
+					netip.MustParseAddr("93.184.216.34"),
+					netip.MustParseAddr("8.8.8.8"),
+				}, nil
+			},
+			base: &stubUnderlyingDialer{
+				onDial: func(_ context.Context, dest net.Destination) (net.Conn, error) {
+					ip := dest.Address.IP().String()
+					if ip == "93.184.216.34" {
+						t.Errorf("panel-blocked IP must never be dialed")
+					}
+					dialed = append(dialed, ip)
+					c1, c2 := stdnet.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				},
+			},
+		}
+
+		ctx, res := directTestContext()
+		res.limiter = l
+		conn, err := d.Dial(ctx, nil, net.TCPDestination(net.ParseAddress("mixed.example.com"), 443), nil)
+		if err != nil {
+			t.Fatalf("expected fallback to allowed IP to succeed, got: %v", err)
+		}
+		_ = conn.Close()
+		gotIP, gotAction, gotReason, _ := res.details("")
+		if gotIP != "8.8.8.8" || gotAction != "allow" || gotReason != "" {
+			t.Fatalf("unexpected dial result: ip=%q action=%q reason=%q", gotIP, gotAction, gotReason)
+		}
+		if len(dialed) != 1 || dialed[0] != "8.8.8.8" {
+			t.Fatalf("unexpected dialed endpoints: %v", dialed)
+		}
+	})
+
+	t.Run("cone UDP WriteTo blocks panel IP", func(t *testing.T) {
+		raw := &dummyPacketConn{}
+		d := &guardedSystemDialer{
+			base: &stubUnderlyingDialer{
+				onDial: func(context.Context, net.Destination) (net.Conn, error) {
+					return &net.PacketConnWrapper{
+						PacketConn: raw,
+						Dest:       &stdnet.UDPAddr{IP: stdnet.ParseIP("8.8.8.8"), Port: 53},
+					}, nil
+				},
+			},
+		}
+		ctx, res := directTestContext()
+		res.limiter = l
+		conn, err := d.Dial(ctx, nil, net.UDPDestination(net.ParseAddress("8.8.8.8"), 53), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		wrapper := conn.(*net.PacketConnWrapper)
+		if _, err := wrapper.PacketConn.WriteTo([]byte("ok"), &stdnet.UDPAddr{IP: stdnet.ParseIP("1.1.1.1"), Port: 53}); err != nil {
+			t.Fatalf("allowed UDP WriteTo failed: %v", err)
+		}
+		if _, err := wrapper.PacketConn.WriteTo([]byte("blocked"), &stdnet.UDPAddr{IP: stdnet.ParseIP("93.184.216.34"), Port: 53}); err == nil {
+			t.Fatal("expected panel-blocked IP WriteTo on Cone UDP socket to be blocked")
+		}
+		if raw.writes != 1 {
+			t.Fatalf("underlying UDP writes = %d, want 1", raw.writes)
+		}
+	})
 }
