@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
+	"time"
 
+	"github.com/InazumaV/V2bX/common/sockbuf"
 	"github.com/InazumaV/V2bX/limiter"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/apernet/hysteria/extras/v2/outbounds"
@@ -21,9 +24,11 @@ func safetyRuleRejection(reason, target string) error {
 }
 
 type panelRuleOutbound struct {
-	tag      string
-	outbound server.Outbound
-	logger   *zap.Logger
+	tag                 string
+	outbound            server.Outbound
+	logger              *zap.Logger
+	authenticatedPolicy bool
+	hasACL              bool
 }
 
 func (o *panelRuleOutbound) TCP(info *server.RequestInfo, reqAddr string) (net.Conn, error) {
@@ -49,26 +54,35 @@ func (o *panelRuleOutbound) CheckUDP(info *server.RequestInfo, reqAddr string) e
 }
 
 func (o *panelRuleOutbound) UDP(info *server.RequestInfo, reqAddr string) (server.UDPConn, error) {
-	if err := o.check("udp", reqAddr); err != nil {
+	limit, err := limiter.GetLimiter(o.tag)
+	if err != nil {
+		return nil, fmt.Errorf("get limiter for %s: %w", o.tag, err)
+	}
+	if err := o.checkWithLimiter(limit, "udp", reqAddr); err != nil {
 		return nil, err
 	}
 	conn, err := o.outbound.UDP(info, reqAddr)
 	if err != nil {
 		return nil, err
 	}
-	limit, err := limiter.GetLimiter(o.tag)
-	if err != nil {
-		conn.Close()
-		return nil, fmt.Errorf("get limiter for %s: %w", o.tag, err)
-	}
+	checkACL := !o.authenticatedPolicy || o.hasACL
 	return &panelRuleUDPConn{
-		UDPConn: conn,
-		check: func(reqAddr string) error {
-			return o.CheckUDP(info, reqAddr)
+		UDPConn:             conn,
+		limit:               limit,
+		authenticatedPolicy: o.authenticatedPolicy,
+		checkOutboundACL:    checkACL,
+		checkPanel: func(target string) error {
+			return o.check("udp", target)
 		},
-		flow:   limit.NewUDPFlowGuard(),
-		tag:    o.tag,
-		logger: o.logger,
+		checkACL: func(target string) error {
+			return o.outbound.CheckUDP(info, target)
+		},
+		flow:            limit.NewUDPFlowGuard(),
+		tag:             o.tag,
+		logger:          o.logger,
+		lastCheckedAddr: reqAddr,
+		lastRuleVer:     limit.RuleVersion(),
+		lastACLAddr:     reqAddr,
 	}, nil
 }
 
@@ -77,6 +91,10 @@ func (o *panelRuleOutbound) check(network, reqAddr string) error {
 	if err != nil {
 		return fmt.Errorf("get limiter for %s: %w", o.tag, err)
 	}
+	return o.checkWithLimiter(l, network, reqAddr)
+}
+
+func (o *panelRuleOutbound) checkWithLimiter(l *limiter.Limiter, network, reqAddr string) error {
 	destination := destinationHost(reqAddr)
 	if reason, reject := limiter.CheckSafetyDestination(network, reqAddr); reject {
 		return safetyRuleRejection(reason, reqAddr)
@@ -98,30 +116,59 @@ func (o *panelRuleOutbound) check(network, reqAddr string) error {
 
 type panelRuleUDPConn struct {
 	server.UDPConn
-	check  func(reqAddr string) error
-	flow   *limiter.UDPFlowGuard
-	tag    string
-	logger *zap.Logger
+	limit               *limiter.Limiter
+	authenticatedPolicy bool
+	checkOutboundACL    bool
+	checkPanel          func(reqAddr string) error
+	checkACL            func(reqAddr string) error
+	flow                *limiter.UDPFlowGuard
+	tag                 string
+	logger              *zap.Logger
+	lastCheckedAddr     string
+	lastRuleVer         uint64
+	lastACLAddr         string
+	lastFlowAddr        string
+	lastFlowSec         int64
 }
 
 func (c *panelRuleUDPConn) WriteTo(b []byte, addr string) (int, error) {
-	if err := c.check(addr); err != nil {
-		return 0, err
-	}
-	if decision := c.flow.Check(addr); decision.Reject {
-		if c.logger != nil {
-			if limit, err := limiter.GetLimiter(c.tag); err == nil {
-				if shouldLog, suppressed := limit.ShouldLogRejection("unknown:"+c.tag, "abuse_udp_flow:"+decision.Reason); shouldLog {
-					c.logger.Warn("abuse guard rejected UDP flow target",
-						zap.String("tag", c.tag),
-						zap.String("target", addr),
-						zap.String("reason", decision.Reason),
-						zap.Int("count", decision.Count),
-						zap.Int("suppressed", suppressed))
-				}
+	if !c.authenticatedPolicy {
+		ruleVer := c.limit.RuleVersion()
+		if addr != c.lastCheckedAddr || ruleVer != c.lastRuleVer {
+			if err := c.checkPanel(addr); err != nil {
+				return 0, err
 			}
+			c.lastCheckedAddr = addr
+			c.lastRuleVer = ruleVer
 		}
-		return 0, fmt.Errorf("%w: %s count=%d", errAbuseGuardRejected, decision.Reason, decision.Count)
+	}
+	if c.checkOutboundACL && addr != c.lastACLAddr {
+		if err := c.checkACL(addr); err != nil {
+			return 0, err
+		}
+		c.lastACLAddr = addr
+	}
+	if c.flow != nil {
+		nowSec := time.Now().Unix()
+		if addr != c.lastFlowAddr || nowSec != c.lastFlowSec {
+			if decision := c.flow.Check(addr); decision.Reject {
+				if c.logger != nil {
+					if limit, err := limiter.GetLimiter(c.tag); err == nil {
+						if shouldLog, suppressed := limit.ShouldLogRejection("unknown:"+c.tag, "abuse_udp_flow:"+decision.Reason); shouldLog {
+							c.logger.Warn("abuse guard rejected UDP flow target",
+								zap.String("tag", c.tag),
+								zap.String("target", addr),
+								zap.String("reason", decision.Reason),
+								zap.Int("count", decision.Count),
+								zap.Int("suppressed", suppressed))
+						}
+					}
+				}
+				return 0, fmt.Errorf("%w: %s count=%d", errAbuseGuardRejected, decision.Reason, decision.Count)
+			}
+			c.lastFlowAddr = addr
+			c.lastFlowSec = nowSec
+		}
 	}
 	return c.UDPConn.WriteTo(b, addr)
 }
@@ -130,9 +177,25 @@ func (c *panelRuleUDPConn) WriteTo(b []byte, addr string) (int, error) {
 // and rejects any domain whose resolved IPv4 or IPv6 address falls into private,
 // loopback, link-local, or cloud-metadata space before any socket is opened.
 type safeResolvedPluggableOutbound struct {
-	tag      string
-	next     outbounds.PluggableOutbound
-	resolver func(outbounds.PluggableOutbound) outbounds.PluggableOutbound
+	tag           string
+	next          outbounds.PluggableOutbound
+	resolver      func(outbounds.PluggableOutbound) outbounds.PluggableOutbound
+	cachedLimiter atomic.Pointer[limiter.Limiter]
+}
+
+func (s *safeResolvedPluggableOutbound) panelLimiter() *limiter.Limiter {
+	if s.tag == "" {
+		return nil
+	}
+	if cached := s.cachedLimiter.Load(); cached != nil && !cached.IsClosed() {
+		return cached
+	}
+	l, err := limiter.GetLimiter(s.tag)
+	if err != nil {
+		return nil
+	}
+	s.cachedLimiter.Store(l)
+	return l
 }
 
 func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *outbounds.AddrEx) error {
@@ -143,12 +206,7 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 	if reason, reject := limiter.CheckSafetyDestination(network, hostPort); reject {
 		return safetyRuleRejection(reason, hostPort)
 	}
-	var panelLimiter *limiter.Limiter
-	if s.tag != "" {
-		if l, err := limiter.GetLimiter(s.tag); err == nil {
-			panelLimiter = l
-		}
-	}
+	panelLimiter := s.panelLimiter()
 	if info := reqAddr.ResolveInfo; info != nil {
 		v4BadReason, v4Bad := limiter.CheckResolvedIP(info.IPv4)
 		v6BadReason, v6Bad := limiter.CheckResolvedIP(info.IPv6)
@@ -200,8 +258,12 @@ func (s *safeResolvedPluggableOutbound) UDP(reqAddr *outbounds.AddrEx) (outbound
 		return nil, err
 	}
 	conn, err := s.next.UDP(reqAddr)
-	if err != nil || s.resolver == nil {
-		return conn, err
+	if err != nil {
+		return nil, err
+	}
+	sockbuf.TuneUDPConn(conn, 1<<20)
+	if s.resolver == nil {
+		return conn, nil
 	}
 	return &safeResolvedUDPConn{
 		UDPConn: conn,

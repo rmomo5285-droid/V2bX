@@ -22,6 +22,32 @@ import (
 
 var certificatePairMu sync.RWMutex
 
+type certCacheKey struct {
+	certPath string
+	keyPath  string
+}
+
+type cachedCertPair struct {
+	cert      *tls.Certificate
+	certMod   time.Time
+	certSize  int64
+	keyMod    time.Time
+	keySize   int64
+	checkedAt time.Time
+}
+
+var (
+	certCacheMu           sync.RWMutex
+	certCache             = make(map[certCacheKey]*cachedCertPair)
+	certCacheStatInterval = 2 * time.Second
+)
+
+func invalidateCertCache() {
+	certCacheMu.Lock()
+	clear(certCache)
+	certCacheMu.Unlock()
+}
+
 type certificateIssuer interface {
 	CreateCert() error
 }
@@ -162,9 +188,74 @@ func certificatePairMatchesDomain(pair tls.Certificate, domain string) (bool, er
 // LoadCertificatePair prevents readers from observing a certificate update
 // between the private-key and certificate replacements.
 func LoadCertificatePair(certPath, keyPath string) (tls.Certificate, error) {
+	ptr, err := LoadCertificatePairPtr(certPath, keyPath)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return *ptr, nil
+}
+
+// LoadCertificatePairPtr returns a cached certificate pointer for repeated TLS
+// handshakes while re-statting files periodically and invalidating on updates.
+// Lock order: always acquire certificatePairMu before certCacheMu.
+func LoadCertificatePairPtr(certPath, keyPath string) (*tls.Certificate, error) {
 	certificatePairMu.RLock()
 	defer certificatePairMu.RUnlock()
-	return tls.LoadX509KeyPair(certPath, keyPath)
+
+	key := certCacheKey{
+		certPath: filepath.Clean(certPath),
+		keyPath:  filepath.Clean(keyPath),
+	}
+	now := time.Now()
+	certCacheMu.RLock()
+	entry := certCache[key]
+	certCacheMu.RUnlock()
+
+	if entry != nil && now.Sub(entry.checkedAt) < certCacheStatInterval {
+		return entry.cert, nil
+	}
+
+	certInfo, certStatErr := os.Stat(certPath)
+	keyInfo, keyStatErr := os.Stat(keyPath)
+	if entry != nil && certStatErr == nil && keyStatErr == nil &&
+		certInfo.ModTime().Equal(entry.certMod) && certInfo.Size() == entry.certSize &&
+		keyInfo.ModTime().Equal(entry.keyMod) && keyInfo.Size() == entry.keySize {
+		certCacheMu.Lock()
+		if cur := certCache[key]; cur == entry {
+			cur.checkedAt = now
+		}
+		certCacheMu.Unlock()
+		return entry.cert, nil
+	}
+
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, err
+	}
+	if pair.Leaf == nil && len(pair.Certificate) > 0 {
+		pair.Leaf, _ = x509.ParseCertificate(pair.Certificate[0])
+	}
+	certPtr := &pair
+
+	if certStatErr != nil {
+		certInfo, certStatErr = os.Stat(certPath)
+	}
+	if keyStatErr != nil {
+		keyInfo, keyStatErr = os.Stat(keyPath)
+	}
+	if certStatErr == nil && keyStatErr == nil {
+		certCacheMu.Lock()
+		certCache[key] = &cachedCertPair{
+			cert:      certPtr,
+			certMod:   certInfo.ModTime(),
+			certSize:  certInfo.Size(),
+			keyMod:    keyInfo.ModTime(),
+			keySize:   keyInfo.Size(),
+			checkedAt: now,
+		}
+		certCacheMu.Unlock()
+	}
+	return certPtr, nil
 }
 
 func readCertificatePair(certPath, keyPath string) (tls.Certificate, []byte, []byte, error) {
@@ -291,11 +382,13 @@ func writeCertificatePairWithReplace(
 	}
 	if err := replace(stagedCert, certPath); err != nil {
 		rollbackErr := restoreFile(keyPath, oldKey, replace)
+		invalidateCertCache()
 		if rollbackErr != nil {
 			return fmt.Errorf("replace certificate: %v; rollback private key: %w", err, rollbackErr)
 		}
 		return fmt.Errorf("replace certificate: %w (private key rolled back)", err)
 	}
+	invalidateCertCache()
 	return nil
 }
 

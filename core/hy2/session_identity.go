@@ -2,10 +2,12 @@ package hy2
 
 import (
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
+	"github.com/InazumaV/V2bX/common/counter"
 	"github.com/InazumaV/V2bX/common/format"
 	"github.com/InazumaV/V2bX/limiter"
 )
@@ -28,10 +30,83 @@ func authUser(id string) string {
 	return id
 }
 
+type hySessionIP struct {
+	addr netip.Addr
+	str  string
+}
+
+type udpAllowCache struct {
+	sessionID uint32
+	addr      string
+	ruleVer   uint64
+}
+
+type hySession struct {
+	authID       string
+	user         string
+	tagUUID      string
+	uid          int
+	limiter      *limiter.Limiter
+	identity     *limiter.UserLimitInfo
+	authAlive    atomic.Pointer[atomic.Bool]
+	storage      atomic.Pointer[counter.TrafficStorage]
+	ip           atomic.Pointer[hySessionIP]
+	lastUDPAllow atomic.Pointer[udpAllowCache]
+	revoked      atomic.Bool
+}
+
+func addrToNetip(addr net.Addr) (netip.Addr, bool) {
+	var ip net.IP
+	switch v := addr.(type) {
+	case *net.UDPAddr:
+		ip = v.IP
+	case *net.TCPAddr:
+		ip = v.IP
+	case *net.IPAddr:
+		ip = v.IP
+	default:
+		return netip.Addr{}, false
+	}
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return a.Unmap(), true
+}
+
+func newHySessionIP(addr net.Addr) *hySessionIP {
+	sip := &hySessionIP{str: extractIPFromAddr(addr)}
+	if a, ok := addrToNetip(addr); ok {
+		sip.addr = a
+	}
+	return sip
+}
+
+func (s *hySession) isValid(requireAuth bool) bool {
+	if s == nil || s.revoked.Load() || s.limiter.IsClosed() || s.identity == nil || s.identity.Revoked.Load() {
+		return false
+	}
+	if requireAuth {
+		alive := s.authAlive.Load()
+		if alive == nil || !alive.Load() {
+			return false
+		}
+	}
+	return true
+}
+
 type hyDevice struct {
 	ip       string
 	lease    *limiter.DeviceLease
 	identity *limiter.UserLimitInfo
+	session  *hySession
+}
+
+func (l *serverLogger) loadSession(authID string) *hySession {
+	if v, ok := l.sessions.Load(authID); ok {
+		return v.(*hySession)
+	}
+	return nil
 }
 
 func (l *serverLogger) ownsIdentity(authID string, identity *limiter.UserLimitInfo) bool {
@@ -43,10 +118,15 @@ func (l *serverLogger) ownsIdentity(authID string, identity *limiter.UserLimitIn
 
 func (l *serverLogger) trackDevice(authID, uuid string, addr net.Addr, limit *limiter.Limiter, create bool) bool {
 	ip := extractIPFromAddr(addr)
+	var tagUUID string
 	l.devicesMu.Lock()
 	defer l.devicesMu.Unlock()
 	if old, ok := l.devices[authID]; ok {
-		current, active := limit.UserLimitInfo.Load(format.UserTag(l.Tag, uuid))
+		if old.identity == nil || old.identity.Revoked.Load() {
+			return false
+		}
+		tagUUID = format.UserTag(l.Tag, uuid)
+		current, active := limit.UserLimitInfo.Load(tagUUID)
 		if !active || current != old.identity {
 			return false
 		}
@@ -57,6 +137,9 @@ func (l *serverLogger) trackDevice(authID, uuid string, addr net.Addr, limit *li
 			return false
 		}
 		old.ip = ip
+		if old.session != nil {
+			old.session.ip.Store(newHySessionIP(addr))
+		}
 		l.devices[authID] = old
 		return true
 	} else if !create {
@@ -65,15 +148,32 @@ func (l *serverLogger) trackDevice(authID, uuid string, addr net.Addr, limit *li
 	if l.devices == nil {
 		l.devices = make(map[string]hyDevice)
 	}
-	lease, reject := limit.AdmitDevice(format.UserTag(l.Tag, uuid), ip)
+	tagUUID = format.UserTag(l.Tag, uuid)
+	lease, reject := limit.AdmitDevice(tagUUID, ip)
 	if reject {
 		return false
 	}
-	current, active := limit.UserLimitInfo.Load(format.UserTag(l.Tag, uuid))
+	current, active := limit.UserLimitInfo.Load(tagUUID)
 	if !active {
 		lease.Close()
 		return false
 	}
-	l.devices[authID] = hyDevice{ip: ip, lease: lease, identity: current.(*limiter.UserLimitInfo)}
+	ident := current.(*limiter.UserLimitInfo)
+	sess := &hySession{
+		authID:   authID,
+		user:     uuid,
+		tagUUID:  tagUUID,
+		uid:      ident.UID,
+		limiter:  limit,
+		identity: ident,
+	}
+	sess.ip.Store(newHySessionIP(addr))
+	if l.auth != nil {
+		if authUID, alive, ok := l.auth.lookupUser(l.Tag, uuid); ok && authUID == ident.UID {
+			sess.authAlive.Store(alive)
+		}
+	}
+	l.devices[authID] = hyDevice{ip: ip, lease: lease, identity: ident, session: sess}
+	l.sessions.Store(authID, sess)
 	return true
 }

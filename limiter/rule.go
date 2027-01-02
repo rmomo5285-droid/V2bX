@@ -99,6 +99,7 @@ func (l *Limiter) CheckDomainRule(destination string) (reject bool) {
 func (l *Limiter) AddProxyLoopTargets(domains []string, ips []string) {
 	l.ruleMu.Lock()
 	defer l.ruleMu.Unlock()
+	l.ruleVersion.Add(1)
 	for _, raw := range domains {
 		h := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimSpace(raw), "*."), "."))
 		if h == "" || h == "localhost" || h == "example.com" {
@@ -269,6 +270,9 @@ func (l *Limiter) HasProtocolRules() bool {
 }
 
 func (l *Limiter) HasProtocolRule(protocol string) bool {
+	if protocol == "bittorrent" {
+		return l.hasBitTorrentRule.Load()
+	}
 	return l.CheckProtocolRule(protocol)
 }
 

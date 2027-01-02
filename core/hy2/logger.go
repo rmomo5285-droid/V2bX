@@ -42,9 +42,11 @@ type hyUDPSession struct {
 type serverLogger struct {
 	devicesMu   sync.Mutex
 	devices     map[string]hyDevice
+	sessions    sync.Map // map[string]*hySession
 	sessionsMu  sync.Mutex
 	udpSessions map[hyUDPSessionKey]hyUDPSession
 	streamUsers *hy2StreamUsers
+	auth        *V2bX
 	Tag         string
 	OutboundTag string
 	logger      *zap.Logger
@@ -81,6 +83,11 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 }
 
 func (l *serverLogger) deviceIP(authID string) string {
+	if sess := l.loadSession(authID); sess != nil {
+		if ip := sess.ip.Load(); ip != nil {
+			return ip.str
+		}
+	}
 	l.devicesMu.Lock()
 	defer l.devicesMu.Unlock()
 	if dev, ok := l.devices[authID]; ok {
@@ -109,9 +116,15 @@ func (l *serverLogger) Disconnect(addr net.Addr, uuid string, err error) {
 	l.devicesMu.Lock()
 	if device, ok := l.devices[authID]; ok {
 		device.lease.Close()
+		if device.session != nil {
+			device.session.revoked.Store(true)
+		}
 		delete(l.devices, authID)
 	}
 	l.devicesMu.Unlock()
+	if v, ok := l.sessions.LoadAndDelete(authID); ok {
+		v.(*hySession).revoked.Store(true)
+	}
 	l.flushAuthUDPSessions(authID)
 	l.logger.Info("client disconnected", zap.String("addr", addr.String()), hy2UserLogField(l.Tag, uuid), zap.Error(err))
 }
@@ -119,12 +132,26 @@ func (l *serverLogger) Disconnect(addr net.Addr, uuid string, err error) {
 func (l *serverLogger) TCPRequest(addr net.Addr, uuid, reqAddr string) {
 	authID := uuid
 	uuid = authUser(uuid)
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Debug("Ignoring callback for removed node", zap.String("tag", l.Tag))
-		return
+	sess := l.loadSession(authID)
+	var limiterinfo *limiter.Limiter
+	if sess != nil && sess.isValid(false) {
+		limiterinfo = sess.limiter
+		if a, ok := addrToNetip(addr); ok {
+			if cur := sess.ip.Load(); cur == nil || cur.addr != a {
+				l.trackDevice(authID, uuid, addr, limiterinfo, false)
+			}
+		} else {
+			l.trackDevice(authID, uuid, addr, limiterinfo, false)
+		}
+	} else {
+		var err error
+		limiterinfo, err = limiter.GetLimiter(l.Tag)
+		if err != nil {
+			l.logger.Debug("Ignoring callback for removed node", zap.String("tag", l.Tag))
+			return
+		}
+		l.trackDevice(authID, uuid, addr, limiterinfo, false)
 	}
-	l.trackDevice(authID, uuid, addr, limiterinfo, false)
 	l.logger.Debug("TCP request", zap.String("addr", addr.String()), hy2UserLogField(l.Tag, uuid), zap.String("reqAddr", reqAddr))
 	// When TraceStream is active on a live Hysteria2 server, UntraceStream emits
 	// the complete TCP event with Tx/Rx bytes and duration on stream close.
@@ -173,19 +200,39 @@ func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) 
 func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, reqAddr string) {
 	authID := uuid
 	uuid = authUser(uuid)
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Debug("Ignoring callback for removed node", zap.String("tag", l.Tag))
-		return
+	sessCache := l.loadSession(authID)
+	var limiterinfo *limiter.Limiter
+	var sourceIP string
+	var uid int
+	if sessCache != nil && sessCache.isValid(false) {
+		limiterinfo = sessCache.limiter
+		uid = sessCache.uid
+		if a, ok := addrToNetip(addr); ok {
+			if cur := sessCache.ip.Load(); cur != nil && cur.addr == a {
+				sourceIP = cur.str
+			} else {
+				l.trackDevice(authID, uuid, addr, limiterinfo, false)
+				sourceIP = extractIPFromAddr(addr)
+			}
+		} else {
+			l.trackDevice(authID, uuid, addr, limiterinfo, false)
+			sourceIP = extractIPFromAddr(addr)
+		}
+	} else {
+		var err error
+		limiterinfo, err = limiter.GetLimiter(l.Tag)
+		if err != nil {
+			l.logger.Debug("Ignoring callback for removed node", zap.String("tag", l.Tag))
+			return
+		}
+		l.trackDevice(authID, uuid, addr, limiterinfo, false)
+		sourceIP = extractIPFromAddr(addr)
+		if v, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
+			uid = v.(*limiter.UserLimitInfo).UID
+		}
 	}
-	l.trackDevice(authID, uuid, addr, limiterinfo, false)
-	sourceIP := extractIPFromAddr(addr)
 	l.logger.Debug("UDP request", zap.String("addr", addr.String()), hy2UserLogField(l.Tag, uuid), zap.Uint32("sessionId", sessionId), zap.String("reqAddr", reqAddr))
 
-	uid := 0
-	if v, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, uuid)); ok {
-		uid = v.(*limiter.UserLimitInfo).UID
-	}
 	sess := hyUDPSession{
 		user:        uuid,
 		uid:         uid,

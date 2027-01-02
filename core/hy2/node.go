@@ -48,6 +48,7 @@ func (h *Hysteria2) AddNode(tag string, info *panel.NodeInfo, config *conf.Optio
 		Tag:         tag,
 		logger:      h.Logger,
 		streamUsers: streamUsers,
+		auth:        h.Auth,
 	}
 	n := Hysteria2node{
 		Tag:         tag,
@@ -120,5 +121,13 @@ func (h *Hysteria2) DelNodeWithTraffic(tag string) ([]panel.UserTraffic, error) 
 	defer h.Auth.mutex.Unlock()
 	traffic := h.drainNodeTraffic(tag, nil, node)
 	delete(h.Auth.usersMap, tag)
+	if h.Auth.userAlive != nil {
+		for _, flag := range h.Auth.userAlive[tag] {
+			if flag != nil {
+				flag.Store(false)
+			}
+		}
+		delete(h.Auth.userAlive, tag)
+	}
 	return traffic, nil
 }

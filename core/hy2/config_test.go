@@ -1,6 +1,9 @@
 package hy2
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestQUICConfigUsesConfiguredStreamWindowAndPathMTUSetting(t *testing.T) {
 	node := &Hysteria2node{}
@@ -38,5 +41,17 @@ func TestQUICConfigDefaultsAreMemorySafe(t *testing.T) {
 	}
 	if got.MaxIncomingStreams != 256 {
 		t.Fatalf("default MaxIncomingStreams = %d, want 256", got.MaxIncomingStreams)
+	}
+}
+
+func TestHy2DefaultUDPIdleTimeout(t *testing.T) {
+	if defaultUDPIdleTimeout != 45*time.Second {
+		t.Fatalf("defaultUDPIdleTimeout = %v, want 45s", defaultUDPIdleTimeout)
+	}
+	if got := resolveUDPIdleTimeout(0); got != 45*time.Second {
+		t.Fatalf("resolveUDPIdleTimeout(0) = %v, want 45s", got)
+	}
+	if got := resolveUDPIdleTimeout(90 * time.Second); got != 90*time.Second {
+		t.Fatalf("resolveUDPIdleTimeout(90s) = %v, want 90s", got)
 	}
 }

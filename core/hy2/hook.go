@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/InazumaV/V2bX/common/accesslog"
@@ -21,6 +22,7 @@ type HookServer struct {
 	Tag                   string
 	logger                *zap.Logger
 	Counter               sync.Map
+	sessions              sync.Map // fallback cache when EventLogger is nil
 	ReportMinTrafficBytes int64
 	StreamUsers           *hy2StreamUsers
 	EventLogger           *serverLogger
@@ -144,13 +146,35 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 
 func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 	authID := id
-	id = authUser(id)
+	var sess *hySession
+	if h.EventLogger != nil {
+		sess = h.EventLogger.loadSession(authID)
+	} else if v, loaded := h.sessions.Load(authID); loaded {
+		sess = v.(*hySession)
+	}
+	if sess != nil && (h.auth == nil || sess.authAlive.Load() != nil) {
+		if !sess.isValid(h.auth != nil) {
+			if h.EventLogger == nil {
+				h.sessions.Delete(authID)
+			}
+			return false
+		}
+		st := sess.storage.Load()
+		if st == nil {
+			st = counter.LoadOrCreate(&h.Counter, h.Tag).GetCounter(sess.user)
+			sess.storage.Store(st)
+		}
+		st.UpCounter.Add(int64(tx))
+		st.DownCounter.Add(int64(rx))
+		return true
+	}
+
+	user := authUser(authID)
 	var authenticatedUID int
+	var authAlive *atomic.Bool
 	if h.auth != nil {
-		h.auth.mutex.RLock()
-		defer h.auth.mutex.RUnlock()
 		var active bool
-		authenticatedUID, active = h.auth.usersMap[h.Tag][id]
+		authenticatedUID, authAlive, active = h.auth.lookupUser(h.Tag, user)
 		if !active {
 			return false
 		}
@@ -162,18 +186,42 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		return false
 	}
 
-	identity, active := limiterinfo.UserLimitInfo.Load(format.UserTag(h.Tag, id))
+	tagUUID := format.UserTag(h.Tag, user)
+	identity, active := limiterinfo.UserLimitInfo.Load(tagUUID)
 	if !active {
 		return false
 	}
-	if h.auth != nil && identity.(*limiter.UserLimitInfo).UID != authenticatedUID {
+	ident := identity.(*limiter.UserLimitInfo)
+	if h.auth != nil && ident.UID != authenticatedUID {
 		return false
 	}
-	if h.EventLogger != nil && !h.EventLogger.ownsIdentity(authID, identity.(*limiter.UserLimitInfo)) {
-		return false
+	if h.EventLogger != nil {
+		if !h.EventLogger.ownsIdentity(authID, ident) {
+			return false
+		}
+		if sess != nil && authAlive != nil {
+			sess.authAlive.Store(authAlive)
+		}
 	}
 
-	storage := counter.LoadOrCreate(&h.Counter, h.Tag).GetCounter(id)
+	storage := counter.LoadOrCreate(&h.Counter, h.Tag).GetCounter(user)
+	if sess != nil {
+		sess.storage.Store(storage)
+	} else if h.EventLogger == nil {
+		cached := &hySession{
+			authID:   authID,
+			user:     user,
+			tagUUID:  tagUUID,
+			uid:      ident.UID,
+			limiter:  limiterinfo,
+			identity: ident,
+		}
+		if authAlive != nil {
+			cached.authAlive.Store(authAlive)
+		}
+		cached.storage.Store(storage)
+		h.sessions.Store(authID, cached)
+	}
 	storage.UpCounter.Add(int64(tx))
 	storage.DownCounter.Add(int64(rx))
 	return true

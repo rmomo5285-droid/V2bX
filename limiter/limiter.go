@@ -23,38 +23,46 @@ var limiter map[string]*Limiter
 func Init() {
 	limitLock.Lock()
 	defer limitLock.Unlock()
+	for _, l := range limiter {
+		if l != nil {
+			l.closed.Store(true)
+		}
+	}
 	limiter = map[string]*Limiter{}
 }
 
 type Limiter struct {
-	NodeID           int
-	EntryTag         string
-	OnlineMinTraffic int64
-	DeviceLimitGrace int
-	activeTCP        atomic.Int32
-	activeUDP        atomic.Int32
-	onlineMu         sync.Mutex
-	devices          map[deviceKey]*deviceState
-	recentDevices    recentDevices
-	deviceCounts     map[string]int
-	ruleMu           sync.RWMutex
-	userStateMu      sync.RWMutex
-	abuse            *abuseGuard
-	audit            *rejectionAudit
-	DomainSuffixes   map[string]struct{}
-	DomainRules      []*regexp.Regexp
-	ProtocolRules    []string
-	PortRules        []panel.PortRule
-	IPRules          []netip.Prefix
-	proxyLoopDomains map[string]struct{}
-	proxyLoopIPs     []netip.Prefix
-	SpeedLimit       int
-	UserOnlineIP     *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline    *sync.Map      // Key: Ip, value: Uid
-	UUIDtoUID        map[string]int // Key: UUID, value: Uid
-	UserLimitInfo    *sync.Map      // Key: TagUUID value: UserLimitInfo
-	SpeedLimiter     *sync.Map      // key: TagUUID, value: *rate.DynamicBucket
-	AliveList        map[int]int    // Key: Uid, value: alive_ip
+	NodeID            int
+	EntryTag          string
+	OnlineMinTraffic  int64
+	DeviceLimitGrace  int
+	closed            atomic.Bool
+	ruleVersion       atomic.Uint64
+	hasBitTorrentRule atomic.Bool
+	activeTCP         atomic.Int32
+	activeUDP         atomic.Int32
+	onlineMu          sync.Mutex
+	devices           map[deviceKey]*deviceState
+	recentDevices     recentDevices
+	deviceCounts      map[string]int
+	ruleMu            sync.RWMutex
+	userStateMu       sync.RWMutex
+	abuse             *abuseGuard
+	audit             *rejectionAudit
+	DomainSuffixes    map[string]struct{}
+	DomainRules       []*regexp.Regexp
+	ProtocolRules     []string
+	PortRules         []panel.PortRule
+	IPRules           []netip.Prefix
+	proxyLoopDomains  map[string]struct{}
+	proxyLoopIPs      []netip.Prefix
+	SpeedLimit        int
+	UserOnlineIP      *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
+	OldUserOnline     *sync.Map      // Key: Ip, value: Uid
+	UUIDtoUID         map[string]int // Key: UUID, value: Uid
+	UserLimitInfo     *sync.Map      // Key: TagUUID value: UserLimitInfo
+	SpeedLimiter      *sync.Map      // key: TagUUID, value: *rate.DynamicBucket
+	AliveList         map[int]int    // Key: Uid, value: alive_ip
 }
 
 type UserLimitInfo struct {
@@ -65,6 +73,18 @@ type UserLimitInfo struct {
 	DynamicSpeedLimit int
 	ExpireTime        int64
 	OverLimit         atomic.Bool
+	Revoked           atomic.Bool
+}
+
+func (l *Limiter) IsClosed() bool {
+	return l == nil || l.closed.Load()
+}
+
+func (l *Limiter) RuleVersion() uint64 {
+	if l == nil {
+		return 0
+	}
+	return l.ruleVersion.Load()
 }
 
 const defaultProxyLoopListPath = "/etc/V2bX/cluster_nodes.txt"
@@ -124,6 +144,9 @@ func GetLimiter(tag string) (info *Limiter, err error) {
 
 func DeleteLimiter(tag string) {
 	limitLock.Lock()
+	if l, ok := limiter[tag]; ok && l != nil {
+		l.closed.Store(true)
+	}
 	delete(limiter, tag)
 	limitLock.Unlock()
 }
@@ -190,18 +213,21 @@ func newUserLimitInfo(user panel.UserInfo) *UserLimitInfo {
 
 func (l *Limiter) addUserLocked(tag string, user panel.UserInfo) {
 	taguuid := format.UserTag(tag, user.Uuid)
-	if value, ok := l.UserLimitInfo.Load(taguuid); ok && value.(*UserLimitInfo).UID == user.Id {
-		info := value.(*UserLimitInfo)
-		info.mu.Lock()
-		speedChanged := info.SpeedLimit != user.SpeedLimit
-		info.SpeedLimit = user.SpeedLimit
-		info.DeviceLimit = user.DeviceLimit
-		effective := int64(determineSpeedLimit(l.SpeedLimit, determineSpeedLimit(info.SpeedLimit, info.DynamicSpeedLimit))) * 1000000 / 8
-		info.mu.Unlock()
-		if speedChanged {
-			l.updateUserBucketLocked(taguuid, effective)
+	if value, ok := l.UserLimitInfo.Load(taguuid); ok {
+		if value.(*UserLimitInfo).UID == user.Id {
+			info := value.(*UserLimitInfo)
+			info.mu.Lock()
+			speedChanged := info.SpeedLimit != user.SpeedLimit
+			info.SpeedLimit = user.SpeedLimit
+			info.DeviceLimit = user.DeviceLimit
+			effective := int64(determineSpeedLimit(l.SpeedLimit, determineSpeedLimit(info.SpeedLimit, info.DynamicSpeedLimit))) * 1000000 / 8
+			info.mu.Unlock()
+			if speedChanged {
+				l.updateUserBucketLocked(taguuid, effective)
+			}
+			return
 		}
-		return
+		value.(*UserLimitInfo).Revoked.Store(true)
 	}
 	l.UserLimitInfo.Store(taguuid, newUserLimitInfo(user))
 	l.UUIDtoUID[user.Uuid] = user.Id
@@ -238,7 +264,9 @@ func (l *Limiter) removeUserLocked(tag string, user panel.UserInfo) {
 	if l.audit != nil {
 		l.audit.removeUser(taguuid)
 	}
-	l.UserLimitInfo.Delete(taguuid)
+	if old, ok := l.UserLimitInfo.LoadAndDelete(taguuid); ok {
+		old.(*UserLimitInfo).Revoked.Store(true)
+	}
 	l.UserOnlineIP.Delete(taguuid)
 	l.onlineMu.Lock()
 	l.recentDevices.remove(taguuid)
@@ -325,12 +353,21 @@ func (l *Limiter) SnapshotRules() RuleSnapshot {
 }
 
 func (l *Limiter) RestoreRules(snapshot RuleSnapshot) {
+	hasBT := false
+	for _, p := range snapshot.protocolRules {
+		if strings.EqualFold(p, "bittorrent") {
+			hasBT = true
+			break
+		}
+	}
 	l.ruleMu.Lock()
 	l.DomainSuffixes = cloneStringSet(snapshot.domainSuffixes)
 	l.DomainRules = append([]*regexp.Regexp(nil), snapshot.domainRules...)
 	l.ProtocolRules = append([]string(nil), snapshot.protocolRules...)
 	l.PortRules = append([]panel.PortRule(nil), snapshot.portRules...)
 	l.IPRules = append([]netip.Prefix(nil), snapshot.ipRules...)
+	l.hasBitTorrentRule.Store(hasBT)
+	l.ruleVersion.Add(1)
 	l.ruleMu.Unlock()
 }
 

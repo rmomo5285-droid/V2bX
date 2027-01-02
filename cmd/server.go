@@ -72,6 +72,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			defer func() { log.SetOutput(os.Stderr); _ = f.Close() }()
 		}
 	}
+	configureAutoMemoryLimit()
 	if c.PprofPort > 0 && c.PprofPort <= 65535 {
 		pprofServer := startLocalPprofServer(c.PprofPort)
 		defer func() {

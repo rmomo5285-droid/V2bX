@@ -305,3 +305,80 @@ func testCertificatePair(t *testing.T, domain string) ([]byte, []byte) {
 	}
 	return certPEM, keyPEM
 }
+
+func TestLoadCertificatePairCacheHitsAndReloadsOnUpdate(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "fullchain.cer")
+	keyPath := filepath.Join(dir, "cert.key")
+	certA, keyA := testCertificatePair(t, "cache-a.example.com")
+	certB, keyB := testCertificatePair(t, "cache-b.example.com")
+	if err := writeCertificatePair(certPath, keyPath, certA, keyA); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := LoadCertificatePairPtr(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := LoadCertificatePairPtr(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatal("expected cached certificate pointer to be reused")
+	}
+
+	if err := writeCertificatePair(certPath, keyPath, certB, keyB); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadCertificatePairPtr(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded == first {
+		t.Fatal("expected writeCertificatePair to invalidate certificate cache")
+	}
+	if reloaded.Leaf == nil || reloaded.Leaf.Subject.CommonName != "cache-b.example.com" {
+		t.Fatalf("reloaded cert leaf CN = %+v, want cache-b.example.com", reloaded.Leaf)
+	}
+
+	// Simulate external renewal with modified timestamp once stat interval elapses.
+	oldInterval := certCacheStatInterval
+	certCacheStatInterval = 0
+	t.Cleanup(func() { certCacheStatInterval = oldInterval })
+	if err := os.WriteFile(certPath, certA, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyA, 0600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(certPath, future, future)
+	_ = os.Chtimes(keyPath, future, future)
+	external, err := LoadCertificatePairPtr(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if external == reloaded || external.Leaf == nil || external.Leaf.Subject.CommonName != "cache-a.example.com" {
+		t.Fatalf("expected external cert update to reload, got %+v", external.Leaf)
+	}
+}
+
+func BenchmarkLoadCertificatePairPtr(b *testing.B) {
+	dir := b.TempDir()
+	certPath := filepath.Join(dir, "fullchain.cer")
+	keyPath := filepath.Join(dir, "cert.key")
+	if err := generateSelfSslCertificate("bench.example.com", certPath, keyPath); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := LoadCertificatePairPtr(certPath, keyPath); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := LoadCertificatePairPtr(certPath, keyPath); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -65,8 +65,15 @@ const (
 	defaultConnReceiveWindow   = 16 * 1024 * 1024 // 16MB
 	defaultMaxIdleTimeout      = 30 * time.Second
 	defaultMaxIncomingStreams  = 256
-	defaultUDPIdleTimeout      = 60 * time.Second
+	defaultUDPIdleTimeout      = 45 * time.Second
 )
+
+func resolveUDPIdleTimeout(configured time.Duration) time.Duration {
+	if configured == 0 {
+		return defaultUDPIdleTimeout
+	}
+	return configured
+}
 
 func (n *Hysteria2node) getTLSConfig(config *conf.Options) (*server.TLSConfig, error) {
 	if config.CertConfig == nil {
@@ -77,16 +84,15 @@ func (n *Hysteria2node) getTLSConfig(config *conf.Options) (*server.TLSConfig, e
 		return nil, fmt.Errorf("the CertMode cannot be none")
 	default:
 		var certs []tls.Certificate
-		cert, err := certloader.LoadCertificatePair(config.CertConfig.CertFile, config.CertConfig.KeyFile)
+		cert, err := certloader.LoadCertificatePairPtr(config.CertConfig.CertFile, config.CertConfig.KeyFile)
 		if err != nil {
 			return nil, err
 		}
-		certs = append(certs, cert)
+		certs = append(certs, *cert)
 		return &server.TLSConfig{
 			Certificates: certs,
 			GetCertificate: func(tlsinfo *tls.ClientHelloInfo) (*tls.Certificate, error) {
-				cert, err := certloader.LoadCertificatePair(config.CertConfig.CertFile, config.CertConfig.KeyFile)
-				return &cert, err
+				return certloader.LoadCertificatePairPtr(config.CertConfig.CertFile, config.CertConfig.KeyFile)
 			},
 		}, nil
 	}
@@ -472,9 +478,11 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 		return nil, err
 	}
 	Outbound = &panelRuleOutbound{
-		tag:      n.Tag,
-		outbound: Outbound,
-		logger:   n.Logger,
+		tag:                 n.Tag,
+		outbound:            Outbound,
+		logger:              n.Logger,
+		authenticatedPolicy: true,
+		hasACL:              c.ACL.File != "" || len(c.ACL.Inline) > 0,
 	}
 	Masq, err := n.getMasqHandler(tls, conn, c)
 	if err != nil {
@@ -489,7 +497,7 @@ func (n *Hysteria2node) getHyConfig(info *panel.NodeInfo, config *conf.Options, 
 		BandwidthConfig:       *n.getBandwidthConfig(info),
 		IgnoreClientBandwidth: info.Hysteria2.Ignore_Client_Bandwidth,
 		DisableUDP:            c.DisableUDP,
-		UDPIdleTimeout:        c.UDPIdleTimeout,
+		UDPIdleTimeout:        resolveUDPIdleTimeout(c.UDPIdleTimeout),
 		EventLogger:           n.EventLogger,
 		TrafficLogger:         n.TrafficLogger,
 		MasqHandler:           Masq,
