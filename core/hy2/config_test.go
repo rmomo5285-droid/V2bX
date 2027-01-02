@@ -23,3 +23,20 @@ func TestQUICConfigUsesConfiguredStreamWindowAndPathMTUSetting(t *testing.T) {
 		t.Fatal("disablePathMTUDiscovery was ignored")
 	}
 }
+
+func TestQUICConfigDefaultsAreMemorySafe(t *testing.T) {
+	node := &Hysteria2node{}
+	got, err := node.getQUICConfig(&serverConfig{})
+	if err != nil {
+		t.Fatalf("get default QUIC config: %v", err)
+	}
+	if got.MaxStreamReceiveWindow != 4<<20 {
+		t.Fatalf("default MaxStreamReceiveWindow = %d, want %d", got.MaxStreamReceiveWindow, 4<<20)
+	}
+	if got.MaxConnectionReceiveWindow != 16<<20 {
+		t.Fatalf("default MaxConnectionReceiveWindow = %d, want %d", got.MaxConnectionReceiveWindow, 16<<20)
+	}
+	if got.MaxIncomingStreams != 256 {
+		t.Fatalf("default MaxIncomingStreams = %d, want 256", got.MaxIncomingStreams)
+	}
+}

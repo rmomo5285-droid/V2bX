@@ -12,12 +12,16 @@ import (
 	"time"
 )
 
-const linuxClkTck = 100.0
+const (
+	linuxClkTck       = 100.0
+	cpuSampleMinDelta = 5 * time.Second
+)
 
 var (
 	cpuMu      sync.Mutex
 	prevTicks  uint64
 	prevSample time.Time
+	lastCPUPct float32
 )
 
 func snapshot() Metrics {
@@ -75,16 +79,23 @@ func readCPUPct() float32 {
 		prevSample = now
 		return 0
 	}
-	elapsed := now.Sub(prevSample).Seconds()
+	elapsed := now.Sub(prevSample)
+	if elapsed < cpuSampleMinDelta {
+		return lastCPUPct
+	}
 	deltaTicks := int64(total - prevTicks)
 	prevTicks = total
 	prevSample = now
 	if elapsed <= 0 || deltaTicks < 0 {
-		return 0
+		return lastCPUPct
 	}
-	pct := (float64(deltaTicks) / linuxClkTck) / elapsed * 100.0
+	pct := (float64(deltaTicks) / linuxClkTck) / elapsed.Seconds() * 100.0
 	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 {
-		return 0
+		return lastCPUPct
 	}
-	return float32(math.Round(pct*10) / 10)
+	if maxPct := float64(runtime.NumCPU()) * 100.0; maxPct > 0 && pct > maxPct {
+		pct = maxPct
+	}
+	lastCPUPct = float32(math.Round(pct*10) / 10)
+	return lastCPUPct
 }

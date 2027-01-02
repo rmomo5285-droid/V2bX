@@ -185,6 +185,7 @@ func TestPanelRuleOutboundBoundsTargetsWithinOneUDPSession(t *testing.T) {
 	l := limiter.AddLimiter("hy2-udp-flow-test", &conf.LimitConfig{
 		AbuseGuardConfig: &conf.AbuseGuardConfig{
 			Enable:                  true,
+			LegacyMode:              true,
 			MaxDistinctDestinations: 100,
 			MaxDistinctIPTargets:    2,
 			MaxDistinctPorts:        100,
@@ -195,16 +196,16 @@ func TestPanelRuleOutboundBoundsTargetsWithinOneUDPSession(t *testing.T) {
 	}
 	stub := &outboundStub{}
 	o := &panelRuleOutbound{tag: "hy2-udp-flow-test", outbound: stub}
-	conn, err := o.UDP(nil, "1.1.1.1:53")
+	conn, err := o.UDP(nil, "1.1.1.1:5355")
 	if err != nil {
 		t.Fatalf("create UDP outbound: %v", err)
 	}
-	for _, target := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+	for _, target := range []string{"1.1.1.1:5355", "8.8.8.8:5355"} {
 		if _, err := conn.WriteTo([]byte("ok"), target); err != nil {
 			t.Fatalf("allowed UDP target %s failed: %v", target, err)
 		}
 	}
-	if _, err := conn.WriteTo([]byte("scan"), "9.9.9.9:53"); !errors.Is(err, errAbuseGuardRejected) {
+	if _, err := conn.WriteTo([]byte("scan"), "9.9.9.9:5355"); !errors.Is(err, errAbuseGuardRejected) {
 		t.Fatalf("same-session UDP scan was not rejected: %v", err)
 	}
 	if len(stub.udpConn.writes) != 2 {

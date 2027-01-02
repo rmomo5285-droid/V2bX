@@ -4,16 +4,89 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/InazumaV/V2bX/api/panel"
 )
 
+const (
+	normalizedDomainPrefix = `(?i)(?:^|\.)`
+	normalizedDomainSuffix = `\.?$`
+)
+
+// extractSuffixDomain detects patterns produced by api/panel.normalizeDomainRule
+// for plain hostnames/suffixes so they can be checked in O(1) via a hash map
+// instead of evaluating a compiled NFA regex per rule.
+func extractSuffixDomain(pattern string) (string, bool) {
+	if !strings.HasPrefix(pattern, normalizedDomainPrefix) || !strings.HasSuffix(pattern, normalizedDomainSuffix) {
+		return "", false
+	}
+	inner := pattern[len(normalizedDomainPrefix) : len(pattern)-len(normalizedDomainSuffix)]
+	if inner == "" {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if ch == '\\' {
+			if i+1 >= len(inner) {
+				return "", false
+			}
+			i++
+			esc := inner[i]
+			if esc != '.' && esc != '-' {
+				return "", false
+			}
+			b.WriteByte(esc)
+			continue
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			if ch >= 'A' && ch <= 'Z' {
+				ch += 'a' - 'A'
+			}
+			b.WriteByte(ch)
+			continue
+		}
+		return "", false
+	}
+	out := b.String()
+	if !strings.Contains(out, ".") {
+		return "", false
+	}
+	return out, true
+}
+
+func matchDomainSuffixMap(table map[string]struct{}, host string) bool {
+	if len(table) == 0 || host == "" {
+		return false
+	}
+	rem := host
+	for {
+		if _, hit := table[rem]; hit {
+			return true
+		}
+		dot := strings.IndexByte(rem, '.')
+		if dot < 0 {
+			return false
+		}
+		rem = rem[dot+1:]
+		if rem == "" {
+			return false
+		}
+	}
+}
+
 func (l *Limiter) CheckDomainRule(destination string) (reject bool) {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(destination), "."))
 	l.ruleMu.RLock()
 	defer l.ruleMu.RUnlock()
-	// have rule
+	if len(l.DomainSuffixes) > 0 && matchDomainSuffixMap(l.DomainSuffixes, host) {
+		return true
+	}
+	// Evaluate remaining explicit regexp rules.
 	for i := range l.DomainRules {
 		if l.DomainRules[i].MatchString(destination) {
 			reject = true
@@ -21,6 +94,154 @@ func (l *Limiter) CheckDomainRule(destination string) (reject bool) {
 		}
 	}
 	return
+}
+
+func (l *Limiter) AddProxyLoopTargets(domains []string, ips []string) {
+	l.ruleMu.Lock()
+	defer l.ruleMu.Unlock()
+	for _, raw := range domains {
+		h := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimSpace(raw), "*."), "."))
+		if h == "" || h == "localhost" || h == "example.com" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(h); err == nil && addr.IsValid() {
+			if !addr.IsLoopback() {
+				l.proxyLoopIPs = appendUniquePrefix(l.proxyLoopIPs, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+			}
+			continue
+		}
+		if l.proxyLoopDomains == nil {
+			l.proxyLoopDomains = make(map[string]struct{})
+		}
+		l.proxyLoopDomains[h] = struct{}{}
+	}
+	for _, raw := range ips {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(raw); err == nil {
+			l.proxyLoopIPs = appendUniquePrefix(l.proxyLoopIPs, normalizePrefix(prefix))
+			continue
+		}
+		if addr, err := netip.ParseAddr(raw); err == nil && addr.IsValid() {
+			addr = addr.Unmap()
+			l.proxyLoopIPs = appendUniquePrefix(l.proxyLoopIPs, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+}
+
+func normalizePrefix(prefix netip.Prefix) netip.Prefix {
+	if prefix.Addr().Is4In6() {
+		addr := prefix.Addr().Unmap()
+		bits := prefix.Bits() - 96
+		if bits < 0 {
+			bits = 0
+		}
+		prefix = netip.PrefixFrom(addr, bits)
+	}
+	return prefix.Masked()
+}
+
+func appendUniquePrefix(list []netip.Prefix, p netip.Prefix) []netip.Prefix {
+	for _, existing := range list {
+		if existing == p {
+			return list
+		}
+	}
+	return append(list, p)
+}
+
+// LoadProxyLoopFile reads optional cluster node IP/CIDR/domain entries from path.
+// Missing files are ignored silently so nodes without a cluster list stay clean.
+func (l *Limiter) LoadProxyLoopFile(path string) {
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var domains, ips []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		entry := strings.TrimSpace(line)
+		if entry == "" {
+			continue
+		}
+		if _, err := netip.ParsePrefix(entry); err == nil {
+			ips = append(ips, entry)
+			continue
+		}
+		if _, err := netip.ParseAddr(entry); err == nil {
+			ips = append(ips, entry)
+			continue
+		}
+		domains = append(domains, entry)
+	}
+	if len(domains) > 0 || len(ips) > 0 {
+		l.AddProxyLoopTargets(domains, ips)
+	}
+}
+
+func (l *Limiter) CheckProxyLoop(destination string) bool {
+	if l == nil {
+		return false
+	}
+	l.ruleMu.RLock()
+	hasDomains := len(l.proxyLoopDomains) > 0
+	hasIPs := len(l.proxyLoopIPs) > 0
+	if !hasDomains && !hasIPs {
+		l.ruleMu.RUnlock()
+		return false
+	}
+	host, _ := splitDestination(destination)
+	if host == "" {
+		l.ruleMu.RUnlock()
+		return false
+	}
+	if hasIPs {
+		if addr, err := netip.ParseAddr(host); err == nil && addr.IsValid() {
+			addr = addr.Unmap()
+			for i := range l.proxyLoopIPs {
+				if l.proxyLoopIPs[i].Contains(addr) {
+					l.ruleMu.RUnlock()
+					return true
+				}
+			}
+			l.ruleMu.RUnlock()
+			return false
+		}
+	}
+	matched := hasDomains && matchDomainSuffixMap(l.proxyLoopDomains, host)
+	l.ruleMu.RUnlock()
+	return matched
+}
+
+func (l *Limiter) CheckResolvedProxyLoopIP(ip net.IP) bool {
+	if l == nil || len(ip) == 0 {
+		return false
+	}
+	l.ruleMu.RLock()
+	if len(l.proxyLoopIPs) == 0 {
+		l.ruleMu.RUnlock()
+		return false
+	}
+	rules := l.proxyLoopIPs
+	l.ruleMu.RUnlock()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	for i := range rules {
+		if rules[i].Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Limiter) CheckProtocolRule(protocol string) (reject bool) {
@@ -38,7 +259,7 @@ func (l *Limiter) CheckProtocolRule(protocol string) (reject bool) {
 func (l *Limiter) HasDomainRules() bool {
 	l.ruleMu.RLock()
 	defer l.ruleMu.RUnlock()
-	return len(l.DomainRules) > 0
+	return len(l.DomainSuffixes) > 0 || len(l.DomainRules) > 0
 }
 
 func (l *Limiter) HasProtocolRules() bool {

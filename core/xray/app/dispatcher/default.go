@@ -647,6 +647,12 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				common.Interrupt(link.Reader)
 				return
 			}
+			if l.CheckProxyLoop(destinationKey) {
+				recordReject("safety:proxy_loop")
+				common.Close(link.Writer)
+				common.Interrupt(link.Reader)
+				return
+			}
 			if origDestIP != "" {
 				origKey := fmt.Sprintf("%s:%d", origDestIP, destination.Port)
 				if strings.Contains(origDestIP, ":") {
@@ -785,7 +791,7 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				TrafficTracked: true,
 			})
 		} else {
-			device, reject := l.AdmitDevice(userEmail, sourceIP)
+			device, reject := l.AdmitDeviceForTarget(userEmail, sourceIP, destinationKey)
 			if reject {
 				l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
 					StartTime: cs.start, OrigDestIP: origDestIP, Action: "reject", RejectReason: "device_limit",
@@ -819,6 +825,17 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				common.Close(link.Writer)
 				common.Interrupt(link.Reader)
 				return
+			} else if decision.Shadow && decision.Reason != "" {
+				l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
+					StartTime:      cs.start,
+					OrigDestIP:     origDestIP,
+					Action:         "allow",
+					RejectReason:   "shadow:abuse:" + decision.Reason,
+					SniffProtocol:  protocol,
+					OutboundTag:    outTag,
+					CoreType:       "xray",
+					TrafficTracked: true,
+				})
 			}
 			if network == "udp" {
 				fallback := ob.Target
@@ -857,10 +874,18 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 				closeReason := "normal_eof"
 				if reason != "" {
 					closeReason = reason
-				} else if cs.flow != nil && cs.flow.ctx.Err() != nil {
+				} else if cs.flow != nil && cs.flow.kicked.Load() {
 					closeReason = "policy_kick"
 				} else if r := cs.closeReason.Load(); r != nil && *r != "" {
 					closeReason = *r
+				} else if cs.flow != nil && cs.flow.ctx.Err() != nil && network == "udp" {
+					closeReason = "idle_timeout"
+				}
+				downBytes := uint64(max(0, cs.down.Load()))
+				upBytes := uint64(max(0, cs.up.Load()))
+				dur := time.Since(cs.start)
+				if dec := l.RecordOutboundResult(userEmail, network, destinationKey, targetIP, downBytes, dur, reason); dec.Shadow && reason == "" {
+					reason = "shadow:abuse:" + dec.Reason
 				}
 				l.RecordAccessDetail(userEmail, sourceIP, network, destinationKey, accesslog.Details{
 					StartTime:      cs.start,
@@ -870,8 +895,8 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 					SniffProtocol:  protocol,
 					OutboundTag:    outTag,
 					CoreType:       "xray",
-					UploadBytes:    uint64(max(0, cs.up.Load())),
-					DownloadBytes:  uint64(max(0, cs.down.Load())),
+					UploadBytes:    upBytes,
+					DownloadBytes:  downBytes,
 					DialMs:         dialMs,
 					CloseReason:    closeReason,
 					TrafficTracked: true,

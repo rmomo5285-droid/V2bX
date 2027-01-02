@@ -47,7 +47,7 @@ func TestUDPPolicyReaderSkipsBlockedBatchesAndChecksEachDestination(t *testing.T
 	const tag = "xray-udp-policy"
 	const user = tag + "|test-user"
 	l := limiter.AddLimiter(tag, &conf.LimitConfig{AbuseGuardConfig: &conf.AbuseGuardConfig{
-		Enable: true, MaxUDPDistinctIPTargets: 1,
+		Enable: true, LegacyMode: true, MaxUDPDistinctIPTargets: 1,
 	}}, []panel.UserInfo{{Id: 12, Uuid: "test-user"}}, nil)
 	t.Cleanup(func() { limiter.DeleteLimiter(tag) })
 	if err := l.UpdateRule(&panel.Rules{Regexp: []string{"^blocked[.]example$"}}); err != nil {

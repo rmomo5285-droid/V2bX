@@ -3,6 +3,7 @@ package dispatcher
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -17,6 +18,7 @@ type trackedLink struct {
 	unblock func()
 	done    chan struct{}
 	manager *LinkManager
+	kicked  atomic.Bool
 }
 
 func (f *trackedLink) finish() {
@@ -86,6 +88,7 @@ func (m *LinkManager) CloseAll(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 	for _, flow := range links {
+		flow.kicked.Store(true)
 		flow.stop()
 		flow.unblock()
 	}

@@ -10,22 +10,33 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/InazumaV/V2bX/common/accesslog"
 	"github.com/InazumaV/V2bX/conf"
 )
 
 const (
 	defaultAbuseWindow             = 10 * time.Second
+	defaultAbuseScanWindow         = 60 * time.Second
 	defaultAbuseBlock              = 60 * time.Second
 	defaultMaxClientConnections    = 20
 	defaultMaxOutboundConnections  = 300
+	defaultOutboundRatePerMinute   = 450
 	defaultMaxDistinctDestinations = 256
 	defaultMaxDistinctIPTargets    = 128
 	defaultMaxDistinctPorts        = 16
+	defaultMaxFailedDistinctIPs    = 28
+	defaultMaxFailedSubnets        = 16
+	defaultMaxFailedPortsPerHost   = 10
+	defaultMaxFailedDestinations   = 64
 	defaultMaxTrackedUsers         = 10000
+	defaultFailedDurationLimit     = 3 * time.Second
+	maxHighPortUDPFoldPerSubnet    = 3
+	maxTrackedPortHostsPerWindow   = 128
 )
 
 type AbuseDecision struct {
 	Reject       bool
+	Shadow       bool
 	Reason       string
 	BlockedUntil time.Time
 	Count        int
@@ -38,13 +49,20 @@ type abuseTargetLimits struct {
 }
 
 type abuseGuardSettings struct {
+	legacyMode             bool
+	shadowMode             bool
 	window                 time.Duration
 	block                  time.Duration
 	maxClientConnections   int
 	maxOutboundConnections int
 	tcp                    abuseTargetLimits
 	udp                    abuseTargetLimits
-	maxTrackedUsers        int
+	// v2 zero-reply short-lived scan thresholds
+	maxFailedIPs          int
+	maxFailedSubnets      int
+	maxFailedPortsPerHost int
+	maxFailedDestinations int
+	maxTrackedUsers       int
 }
 
 type abuseUserState struct {
@@ -72,11 +90,14 @@ type UDPFlowGuard struct {
 }
 
 type abuseWindow struct {
-	blocked      AbuseDecision
-	connections  []time.Time
-	destinations recentTargets
-	ipTargets    recentTargets
-	ports        recentTargets
+	blocked           AbuseDecision
+	connections       []time.Time
+	destinations      recentTargets
+	ipTargets         recentTargets
+	subnets           recentTargets
+	ports             recentTargets
+	portsByHost       map[string]*recentTargets
+	highPortUDPSubnet map[string]int
 }
 
 type recentTarget struct {
@@ -118,36 +139,109 @@ func (s *recentTargets) touch(key string, now, cutoff time.Time) int {
 	return len(s.entries)
 }
 
+func isAbuseExempt(network, host, port string) bool {
+	if strings.EqualFold(network, "udp") {
+		switch port {
+		case "53", "123", "3478", "3479", "19302":
+			return true
+		}
+	}
+	if host != "" {
+		if accesslog.IsDefaultProbeDomain(host) {
+			return true
+		}
+		if matchDomainSuffixMap(speedtestExemptDomains, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHighPortUDP(network, port string) bool {
+	if !strings.EqualFold(network, "udp") || port == "" {
+		return false
+	}
+	if port == "8000" {
+		return true
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 49152 && n <= 65535
+}
+
+func subnetKeyForAddr(addr netip.Addr) string {
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return netip.PrefixFrom(addr, 16).Masked().String()
+	}
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 48).Masked().String()
+	}
+	return ""
+}
+
 func newAbuseGuard(config *conf.AbuseGuardConfig) *abuseGuard {
 	if config == nil || !config.Enable {
 		return nil
 	}
+	if config.LegacyMode {
+		return &abuseGuard{
+			settings: abuseGuardSettings{
+				legacyMode:             true,
+				shadowMode:             config.ShadowMode,
+				window:                 durationOrDefault(config.WindowSeconds, defaultAbuseWindow),
+				block:                  durationOrDefault(config.BlockSeconds, defaultAbuseBlock),
+				maxClientConnections:   thresholdOrDefault(config.MaxClientConnections, defaultMaxClientConnections),
+				maxOutboundConnections: thresholdOrDefault(config.MaxOutboundConnections, defaultMaxOutboundConnections),
+				tcp: abuseTargetLimits{
+					destinations: thresholdOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations),
+					ipTargets:    thresholdOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets),
+					ports:        thresholdOrDefault(config.MaxDistinctPorts, defaultMaxDistinctPorts),
+				},
+				udp: abuseTargetLimits{
+					destinations: thresholdOrDefault(config.MaxUDPDistinctDestinations,
+						thresholdOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations)),
+					ipTargets: thresholdOrDefault(config.MaxUDPDistinctIPTargets,
+						thresholdOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets)),
+					ports: thresholdOrDefault(config.MaxUDPDistinctPorts, 0),
+				},
+				maxTrackedUsers: intOrDefault(config.MaxTrackedUsers, defaultMaxTrackedUsers),
+			},
+			users: make(map[string]*abuseUserState),
+		}
+	}
+
+	// Abuse Guard v2: intentionally supersedes legacy WindowSeconds/BlockSeconds/
+	// MaxDistinctIPTargets=32/600s pinned in older node config.json files so
+	// upgrading the binary immediately deploys the 1M-sample calibrated thresholds.
 	return &abuseGuard{
 		settings: abuseGuardSettings{
-			window:                 durationOrDefault(config.WindowSeconds, defaultAbuseWindow),
-			block:                  durationOrDefault(config.BlockSeconds, defaultAbuseBlock),
+			legacyMode:             false,
+			shadowMode:             config.ShadowMode,
+			window:                 durationOrDefault(config.ScanWindowSeconds, defaultAbuseScanWindow),
+			block:                  durationOrDefault(config.CooldownSeconds, defaultAbuseBlock),
 			maxClientConnections:   thresholdOrDefault(config.MaxClientConnections, defaultMaxClientConnections),
-			maxOutboundConnections: thresholdOrDefault(config.MaxOutboundConnections, defaultMaxOutboundConnections),
+			maxOutboundConnections: thresholdOrDefault(config.OutboundRatePerMinute, defaultOutboundRatePerMinute),
 			tcp: abuseTargetLimits{
-				destinations: thresholdOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations),
-				ipTargets:    thresholdOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets),
-				ports:        thresholdOrDefault(config.MaxDistinctPorts, defaultMaxDistinctPorts),
+				destinations: thresholdOrDefault(config.MaxFailedDestinations, defaultMaxFailedDestinations),
+				ipTargets:    thresholdOrDefault(config.MaxFailedDistinctIPs, defaultMaxFailedDistinctIPs),
+				ports:        thresholdOrDefault(config.MaxFailedPortsPerHost, defaultMaxFailedPortsPerHost),
 			},
 			udp: abuseTargetLimits{
-				destinations: thresholdOrDefault(config.MaxUDPDistinctDestinations,
-					thresholdOrDefault(config.MaxDistinctDestinations, defaultMaxDistinctDestinations)),
-				ipTargets: thresholdOrDefault(config.MaxUDPDistinctIPTargets,
-					thresholdOrDefault(config.MaxDistinctIPTargets, defaultMaxDistinctIPTargets)),
-				ports: thresholdOrDefault(config.MaxUDPDistinctPorts, 0),
+				destinations: thresholdOrDefault(config.MaxFailedDestinations, defaultMaxFailedDestinations),
+				ipTargets:    thresholdOrDefault(config.MaxFailedDistinctIPs, defaultMaxFailedDistinctIPs),
+				ports:        thresholdOrDefault(config.MaxFailedPortsPerHost, defaultMaxFailedPortsPerHost),
 			},
-			maxTrackedUsers: intOrDefault(config.MaxTrackedUsers, defaultMaxTrackedUsers),
+			maxFailedIPs:          thresholdOrDefault(config.MaxFailedDistinctIPs, defaultMaxFailedDistinctIPs),
+			maxFailedSubnets:      thresholdOrDefault(config.MaxFailedDistinctSubnets, defaultMaxFailedSubnets),
+			maxFailedPortsPerHost: thresholdOrDefault(config.MaxFailedPortsPerHost, defaultMaxFailedPortsPerHost),
+			maxFailedDestinations: thresholdOrDefault(config.MaxFailedDestinations, defaultMaxFailedDestinations),
+			maxTrackedUsers:       intOrDefault(config.MaxTrackedUsers, defaultMaxTrackedUsers),
 		},
 		users: make(map[string]*abuseUserState),
 	}
 }
 
 func durationOrDefault(seconds int, fallback time.Duration) time.Duration {
-	// Cleanup and audit retention multiply the configured window.
 	const maxSeconds = int64(1<<63-1) / int64(4*time.Second)
 	if seconds <= 0 || int64(seconds) > maxSeconds {
 		return fallback
@@ -169,6 +263,14 @@ func thresholdOrDefault(value, fallback int) int {
 	return max(value, -1)
 }
 
+func (g *abuseGuard) applyShadow(d AbuseDecision) AbuseDecision {
+	if d.Reject && g.settings.shadowMode {
+		d.Reject = false
+		d.Shadow = true
+	}
+	return d
+}
+
 func (g *abuseGuard) checkClientConnection(user string, now time.Time) AbuseDecision {
 	state := g.lockState(user, now)
 	if state == nil {
@@ -178,10 +280,10 @@ func (g *abuseGuard) checkClientConnection(user string, now time.Time) AbuseDeci
 
 	now = state.touch(now)
 	if decision := state.client.prepare(now); decision.Reject {
-		return decision
+		return g.applyShadow(decision)
 	}
 	if count, exceeded := state.client.countConnection(now, g.settings.window, g.settings.maxClientConnections); exceeded {
-		return state.client.block(now, g.settings.block, "client_connection_rate", count)
+		return g.applyShadow(state.client.block(now, g.settings.block, "client_connection_rate", count))
 	}
 	return AbuseDecision{}
 }
@@ -201,6 +303,10 @@ func (g *UDPFlowGuard) check(destination string, now time.Time) AbuseDecision {
 	if g == nil {
 		return AbuseDecision{}
 	}
+	host, port, _ := parseAbuseTarget(destination, true)
+	if isAbuseExempt("udp", host, port) {
+		return AbuseDecision{}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -209,9 +315,22 @@ func (g *UDPFlowGuard) check(destination string, now time.Time) AbuseDecision {
 	}
 	g.lastSeen = now
 	if decision := g.window.prepare(now); decision.Reject {
+		if g.settings.shadowMode {
+			decision.Reject = false
+			decision.Shadow = true
+		}
 		return decision
 	}
-	return g.window.checkTarget(destination, now, g.settings, g.settings.udp, "udp_flow_")
+	limits := g.settings.udp
+	if !g.settings.legacyMode {
+		limits.ports = 0
+	}
+	d := g.window.checkTarget(destination, "udp", now, g.settings, limits, "udp_flow_")
+	if d.Reject && g.settings.shadowMode {
+		d.Reject = false
+		d.Shadow = true
+	}
+	return d
 }
 
 func (g *UDPFlowGuard) DistinctTargets() uint16 {
@@ -225,11 +344,23 @@ func (g *UDPFlowGuard) DistinctTargets() uint16 {
 }
 
 func (g *abuseGuard) checkOutbound(user, destination string, now time.Time, network ...string) AbuseDecision {
-	udp := len(network) > 0 && strings.EqualFold(network[0], "udp")
-	return g.checkOutboundActivity(user, destination, now, udp, true)
+	netName := "tcp"
+	if len(network) > 0 && strings.EqualFold(network[0], "udp") {
+		netName = "udp"
+	}
+	return g.checkOutboundActivity(user, destination, now, netName == "udp", true)
 }
 
 func (g *abuseGuard) checkOutboundActivity(user, destination string, now time.Time, udp, newConnection bool) AbuseDecision {
+	netName := "tcp"
+	if udp {
+		netName = "udp"
+	}
+	host, port, _ := parseAbuseTarget(destination, true)
+	if isAbuseExempt(netName, host, port) {
+		return AbuseDecision{}
+	}
+
 	state := g.lockState(user, now)
 	if state == nil {
 		return AbuseDecision{Reject: true, Reason: "tracker_capacity"}
@@ -238,21 +369,120 @@ func (g *abuseGuard) checkOutboundActivity(user, destination string, now time.Ti
 
 	now = state.touch(now)
 	if decision := state.client.activeBlock(now); decision.Reject {
-		return decision
+		return g.applyShadow(decision)
 	}
 	window, limits := &state.tcp, g.settings.tcp
 	if udp {
 		window, limits = &state.udp, g.settings.udp
 	}
 	if decision := window.prepare(now); decision.Reject {
-		return decision
+		return g.applyShadow(decision)
 	}
 	if newConnection {
 		if count, exceeded := window.countConnection(now, g.settings.window, g.settings.maxOutboundConnections); exceeded {
-			return window.block(now, g.settings.block, "outbound_connection_rate", count)
+			return g.applyShadow(window.block(now, g.settings.block, "outbound_connection_rate", count))
 		}
 	}
-	return window.checkTarget(destination, now, g.settings, limits, "")
+	// In v2, scan rules run post-close on zero-reply short-lived (<3s) connections only.
+	if !g.settings.legacyMode {
+		return AbuseDecision{}
+	}
+	return g.applyShadow(window.checkTarget(destination, netName, now, g.settings, limits, ""))
+}
+
+func (g *abuseGuard) recordOutboundResult(user, network, destination, resolvedIP string, downloadBytes uint64, duration time.Duration, rejectReason string, now time.Time) AbuseDecision {
+	if g.settings.legacyMode || downloadBytes > 0 || duration >= defaultFailedDurationLimit || IsSilentDropReason(rejectReason) {
+		return AbuseDecision{}
+	}
+	host, port, hostIsIP := parseAbuseTarget(destination, true)
+	if isAbuseExempt(network, host, port) {
+		return AbuseDecision{}
+	}
+	state := g.lockState(user, now)
+	if state == nil {
+		return AbuseDecision{}
+	}
+	defer state.mu.Unlock()
+
+	now = state.touch(now)
+	window := &state.tcp
+	if strings.EqualFold(network, "udp") {
+		window = &state.udp
+	}
+	if decision := window.prepare(now); decision.Reject {
+		return g.applyShadow(decision)
+	}
+
+	cutoff := now.Add(-g.settings.window)
+	if host != "" && g.settings.maxFailedDestinations > 0 {
+		if count := window.destinations.touch(host, now, cutoff); count > g.settings.maxFailedDestinations {
+			return g.applyShadow(window.block(now, g.settings.block, "distinct_destination_scan", count))
+		}
+	}
+
+	var addr netip.Addr
+	var hasIP bool
+	if hostIsIP {
+		if a, err := netip.ParseAddr(host); err == nil {
+			addr, hasIP = a.Unmap(), true
+		}
+	} else if resolvedIP != "" {
+		if a, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(resolvedIP), "[]")); err == nil {
+			addr, hasIP = a.Unmap(), true
+		}
+	}
+	if hasIP && g.settings.maxFailedIPs > 0 {
+		subnet := subnetKeyForAddr(addr)
+		ipStr := addr.String()
+		countIP := true
+		if isHighPortUDP(network, port) && subnet != "" {
+			if _, already := window.ipTargets.entries[ipStr]; !already {
+				if window.highPortUDPSubnet == nil {
+					window.highPortUDPSubnet = make(map[string]int)
+				}
+				if window.highPortUDPSubnet[subnet] >= maxHighPortUDPFoldPerSubnet {
+					countIP = false
+				} else {
+					window.highPortUDPSubnet[subnet]++
+				}
+			}
+		}
+		if countIP {
+			ipCount := window.ipTargets.touch(ipStr, now, cutoff)
+			subnetCount := 0
+			if subnet != "" {
+				subnetCount = window.subnets.touch(subnet, now, cutoff)
+			}
+			minSubnets := g.settings.maxFailedSubnets
+			if minSubnets <= 0 {
+				minSubnets = 1
+			}
+			if ipCount >= g.settings.maxFailedIPs && subnetCount >= minSubnets {
+				return g.applyShadow(window.block(now, g.settings.block, "distinct_ip_scan", ipCount))
+			}
+		}
+	}
+
+	if port != "" && host != "" && g.settings.maxFailedPortsPerHost > 0 {
+		if window.portsByHost == nil {
+			window.portsByHost = make(map[string]*recentTargets)
+		}
+		pt := window.portsByHost[host]
+		if pt == nil {
+			if len(window.portsByHost) >= maxTrackedPortHostsPerWindow {
+				for k := range window.portsByHost {
+					delete(window.portsByHost, k)
+					break
+				}
+			}
+			pt = &recentTargets{}
+			window.portsByHost[host] = pt
+		}
+		if count := pt.touch(port, now, cutoff); count >= g.settings.maxFailedPortsPerHost {
+			return g.applyShadow(window.block(now, g.settings.block, "distinct_port_scan", count))
+		}
+	}
+	return AbuseDecision{}
 }
 
 func (w *abuseWindow) activeBlock(now time.Time) AbuseDecision {
@@ -290,11 +520,11 @@ func (w *abuseWindow) countConnection(now time.Time, window time.Duration, limit
 	return len(w.connections), len(w.connections) > limit
 }
 
-func (w *abuseWindow) checkTarget(destination string, now time.Time, settings abuseGuardSettings, limits abuseTargetLimits, prefix string) AbuseDecision {
+func (w *abuseWindow) checkTarget(destination, network string, now time.Time, settings abuseGuardSettings, limits abuseTargetLimits, prefix string) AbuseDecision {
 	if limits.destinations <= 0 && limits.ipTargets <= 0 && limits.ports <= 0 {
 		return AbuseDecision{}
 	}
-	host, port, isIP := parseAbuseTarget(destination, limits.ports > 0)
+	host, port, isIP := parseAbuseTarget(destination, limits.ports > 0 || strings.EqualFold(network, "udp"))
 	cutoff := now.Add(-settings.window)
 	destinationReason, ipReason, portReason := "distinct_destination_scan", "distinct_ip_scan", "distinct_port_scan"
 	if prefix == "udp_flow_" {
@@ -306,8 +536,28 @@ func (w *abuseWindow) checkTarget(destination string, now time.Time, settings ab
 		}
 	}
 	if isIP && limits.ipTargets > 0 {
-		if count := w.ipTargets.touch(host, now, cutoff); count > limits.ipTargets {
-			return w.block(now, settings.block, ipReason, count)
+		countIP := true
+		if isHighPortUDP(network, port) {
+			if addr, err := netip.ParseAddr(host); err == nil {
+				subnet := subnetKeyForAddr(addr)
+				if subnet != "" {
+					if _, already := w.ipTargets.entries[host]; !already {
+						if w.highPortUDPSubnet == nil {
+							w.highPortUDPSubnet = make(map[string]int)
+						}
+						if w.highPortUDPSubnet[subnet] >= maxHighPortUDPFoldPerSubnet {
+							countIP = false
+						} else {
+							w.highPortUDPSubnet[subnet]++
+						}
+					}
+				}
+			}
+		}
+		if countIP {
+			if count := w.ipTargets.touch(host, now, cutoff); count > limits.ipTargets {
+				return w.block(now, settings.block, ipReason, count)
+			}
 		}
 	}
 	if port != "" && limits.ports > 0 {
@@ -335,8 +585,6 @@ func (g *abuseGuard) isBlocked(user string, now time.Time) AbuseDecision {
 	return state.client.activeBlock(now)
 }
 
-// Acquire the state lock while its map entry is protected. Cleanup and removal
-// use the same lock order, so no caller can update a detached entry.
 func (g *abuseGuard) lockExistingState(user string) *abuseUserState {
 	g.mu.RLock()
 	state := g.users[user]
@@ -402,8 +650,6 @@ func (g *abuseGuard) cleanupLocked(now time.Time) {
 	g.nextGC.Store(now.Add(g.settings.window).UnixNano())
 	g.nextEviction = time.Time{}
 
-	// One idle window expires the counters. Any active cooldown retains
-	// the state through its deadline.
 	for user, state := range g.users {
 		state.mu.Lock()
 		expires := state.lastSeen.Add(g.settings.window)
@@ -442,8 +688,6 @@ func parseAbuseTarget(destination string, needPort bool) (host, port string, isI
 	}
 	host = strings.Trim(strings.TrimSpace(host), "[]")
 	if addr, err := netip.ParseAddr(host); err == nil {
-		// Pure IPv4 literals parsed by netip.ParseAddr are already canonical;
-		// avoid a per-packet String() heap allocation on UDP hot paths.
 		if !addr.Is4() {
 			host = addr.WithZone("").Unmap().String()
 		}

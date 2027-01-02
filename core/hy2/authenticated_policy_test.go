@@ -16,7 +16,7 @@ import (
 func TestAuthenticatedUDPChecksLaterPayloadAndSharesUIDAcrossSessions(t *testing.T) {
 	limiter.Init()
 	limit := limiter.AddLimiter("udp-policy", &conf.LimitConfig{AbuseGuardConfig: &conf.AbuseGuardConfig{
-		Enable: true, MaxUDPDistinctIPTargets: 2,
+		Enable: true, LegacyMode: true, MaxUDPDistinctIPTargets: 2,
 	}}, []panel.UserInfo{{Id: 42, Uuid: "user"}}, nil)
 	t.Cleanup(func() { limiter.DeleteLimiter("udp-policy") })
 	if err := limit.UpdateRule(&panel.Rules{Protocol: []string{"bittorrent"}}); err != nil {
@@ -106,7 +106,7 @@ func TestDNSCacheReusesAnswersWithoutSharingMutableSafetyState(t *testing.T) {
 
 func TestNativeAuthReservesDeviceAndMigratesWithoutEvictingOtherConnections(t *testing.T) {
 	limiter.Init()
-	limit := limiter.AddLimiter("auth-devices", &conf.LimitConfig{}, []panel.UserInfo{{Id: 42, Uuid: "secret", DeviceLimit: 1}}, nil)
+	limit := limiter.AddLimiter("auth-devices", &conf.LimitConfig{DeviceLimitGrace: -1}, []panel.UserInfo{{Id: 42, Uuid: "secret", DeviceLimit: 1}}, nil)
 	t.Cleanup(func() { limiter.DeleteLimiter("auth-devices") })
 	events := &serverLogger{Tag: "auth-devices", logger: zap.NewNop()}
 	auth := &nodeAuthenticator{
@@ -119,7 +119,7 @@ func TestNativeAuthReservesDeviceAndMigratesWithoutEvictingOtherConnections(t *t
 		t.Fatal("authentication did not reserve device before returning")
 	}
 	t.Cleanup(func() { events.Disconnect(addr, id, nil) })
-	other := &net.UDPAddr{IP: net.ParseIP("192.0.2.2"), Port: 23456}
+	other := &net.UDPAddr{IP: net.ParseIP("192.0.3.2"), Port: 23456}
 	if ok, _ := auth.Authenticate(other, "secret", 0); ok {
 		t.Fatal("new IP bypassed device limit")
 	}
@@ -128,7 +128,7 @@ func TestNativeAuthReservesDeviceAndMigratesWithoutEvictingOtherConnections(t *t
 	if err := hook.CheckClientAddress(id, other); err != nil {
 		t.Fatalf("sole active client could not migrate: %v", err)
 	}
-	if snapshot := limit.ActiveDeviceSnapshot()[42]; len(snapshot) != 1 || snapshot[0] != other.IP.String() {
+	if snapshot := limit.ActiveDeviceSnapshot()[42]; len(snapshot) != 1 || snapshot[0] != "192.0.3.0/24" {
 		t.Fatalf("migration retained old device: %v", snapshot)
 	}
 	// A rejected second connection cannot signal an account-wide disconnect.

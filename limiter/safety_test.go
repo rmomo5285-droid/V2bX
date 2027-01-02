@@ -28,6 +28,10 @@ func TestCheckSafetyDestination(t *testing.T) {
 		{name: "localhost name", network: "tcp", destination: "localhost:8080", reject: true},
 		{name: "SMTP delivery", network: "tcp", destination: "mail.example.com:25", reject: true},
 		{name: "UDP port 25", network: "udp", destination: "1.1.1.1:25", reject: false},
+		{name: "LAN SSDP UDP 1900", network: "udp", destination: "239.255.255.250:1900", reject: true},
+		{name: "LAN NAT-PMP UDP 5351", network: "udp", destination: "1.1.1.1:5351", reject: true},
+		{name: "LAN mDNS UDP 5353", network: "udp", destination: "1.1.1.1:5353", reject: true},
+		{name: "LAN NetBIOS UDP 137", network: "udp", destination: "1.1.1.1:137", reject: true},
 		{name: "public IPv4", network: "tcp", destination: "1.1.1.1:443", reject: false},
 		{name: "public IPv6", network: "tcp", destination: "[2606:4700:4700::1111]:443", reject: false},
 		{name: "globally reachable IANA anycast", network: "tcp", destination: "192.0.0.9:443", reject: false},
@@ -49,5 +53,22 @@ func TestCheckSafetyDestination(t *testing.T) {
 	}
 	if _, reject := CheckResolvedIP(net.ParseIP("1.1.1.1")); reject {
 		t.Fatal("CheckResolvedIP rejected public IPv4")
+	}
+	if !IsSilentDropReason("safety:private_or_special_ip") || !IsSilentDropReason("safety:local_discovery_port") || !IsSilentDropReason("safety:proxy_loop") {
+		t.Fatal("expected silent drop reasons to be recognized")
+	}
+	if IsSilentDropReason("safety:outbound_tcp_port_25") {
+		t.Fatal("port 25 must not be classified as silent drop")
+	}
+	l := &Limiter{}
+	l.AddProxyLoopTargets([]string{"runfast.vpscope.com"}, []string{"89.185.27.220", "161.248.62.0/24"})
+	if !l.CheckProxyLoop("runfast.vpscope.com:10002") || !l.CheckProxyLoop("sub.runfast.vpscope.com:443") {
+		t.Fatal("expected relay domain loop to match")
+	}
+	if !l.CheckProxyLoop("89.185.27.220:10006") || !l.CheckProxyLoop("161.248.62.159:10007") {
+		t.Fatal("expected cluster IP/CIDR loop to match")
+	}
+	if l.CheckProxyLoop("example.com:443") || l.CheckProxyLoop("1.1.1.1:443") {
+		t.Fatal("normal destination matched proxy loop")
 	}
 }

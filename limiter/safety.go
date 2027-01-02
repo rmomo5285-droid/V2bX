@@ -45,16 +45,33 @@ var safeDestinationExceptions = []netip.Prefix{
 }
 
 // CheckSafetyDestination rejects targets that a public proxy node should not
-// reach: local/special-use addresses and direct SMTP delivery on TCP port 25.
+// reach: local/special-use addresses, LAN discovery UDP broadcasts, and direct
+// SMTP delivery on TCP port 25.
 func CheckSafetyDestination(network, destination string) (string, bool) {
 	host, port := splitDestination(destination)
 	if isUnsafeDestinationHost(host) {
 		return "private_or_special_ip", true
 	}
+	if strings.EqualFold(network, "udp") {
+		switch port {
+		case "137", "138", "1900", "5351", "5353":
+			return "local_discovery_port", true
+		}
+	}
 	if strings.EqualFold(network, "tcp") && port == "25" {
 		return "outbound_tcp_port_25", true
 	}
 	return "", false
+}
+
+// IsSilentDropReason reports whether a rejection reason represents benign
+// local/private/broadcast/loop noise that must never incur abuse penalties.
+func IsSilentDropReason(reason string) bool {
+	switch reason {
+	case "safety:private_or_special_ip", "safety:local_discovery_port", "safety:proxy_loop":
+		return true
+	}
+	return false
 }
 
 func isUnsafeDestinationHost(host string) bool {

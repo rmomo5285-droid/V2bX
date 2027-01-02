@@ -61,10 +61,10 @@ const (
 )
 
 const (
-	defaultStreamReceiveWindow = 8388608                            // 8MB
-	defaultConnReceiveWindow   = defaultStreamReceiveWindow * 5 / 2 // 20MB
+	defaultStreamReceiveWindow = 4 * 1024 * 1024  // 4MB
+	defaultConnReceiveWindow   = 16 * 1024 * 1024 // 16MB
 	defaultMaxIdleTimeout      = 30 * time.Second
-	defaultMaxIncomingStreams  = 4096
+	defaultMaxIncomingStreams  = 256
 	defaultUDPIdleTimeout      = 60 * time.Second
 )
 

@@ -81,6 +81,9 @@ func (o *panelRuleOutbound) check(network, reqAddr string) error {
 	if reason, reject := limiter.CheckSafetyDestination(network, reqAddr); reject {
 		return safetyRuleRejection(reason, reqAddr)
 	}
+	if l.CheckProxyLoop(reqAddr) {
+		return safetyRuleRejection("proxy_loop", reqAddr)
+	}
 	if port, reject := l.CheckPortTarget(network, reqAddr); reject {
 		return &policyRejectError{cause: fmt.Errorf("%w: %s/%d", errPanelRuleRejected, network, port), reason: "panel_port"}
 	}
@@ -149,6 +152,12 @@ func (s *safeResolvedPluggableOutbound) checkResolved(network string, reqAddr *o
 	if info := reqAddr.ResolveInfo; info != nil {
 		v4BadReason, v4Bad := limiter.CheckResolvedIP(info.IPv4)
 		v6BadReason, v6Bad := limiter.CheckResolvedIP(info.IPv6)
+		if !v4Bad && panelLimiter != nil && panelLimiter.CheckResolvedProxyLoopIP(info.IPv4) {
+			v4BadReason, v4Bad = "proxy_loop", true
+		}
+		if !v6Bad && panelLimiter != nil && panelLimiter.CheckResolvedProxyLoopIP(info.IPv6) {
+			v6BadReason, v6Bad = "proxy_loop", true
+		}
 		v4PanelBad := !v4Bad && panelLimiter != nil && panelLimiter.CheckResolvedIPRule(info.IPv4)
 		v6PanelBad := !v6Bad && panelLimiter != nil && panelLimiter.CheckResolvedIPRule(info.IPv6)
 		v4Rejected := v4Bad || v4PanelBad

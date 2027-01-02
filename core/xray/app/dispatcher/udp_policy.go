@@ -113,6 +113,9 @@ func (r *udpPolicyReader) rejectionReason(destination net.Destination, target st
 	if reason, reject := limiter.CheckSafetyDestination("udp", target); reject {
 		return "safety:" + reason
 	}
+	if r.limiter.CheckProxyLoop(target) {
+		return "safety:proxy_loop"
+	}
 	if r.limiter.HasPortRules() && r.limiter.CheckPortRule("udp", uint16(destination.Port)) {
 		return "panel_port"
 	}

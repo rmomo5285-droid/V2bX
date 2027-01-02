@@ -221,6 +221,28 @@ var defaultProbeDomains = []string{
 	"wifi.vivo.com.cn",
 }
 
+var defaultProbeDomainSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(defaultProbeDomains))
+	for _, raw := range defaultProbeDomains {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if h != "" {
+			m[h] = struct{}{}
+		}
+	}
+	return m
+}()
+
+// IsDefaultProbeDomain reports whether host matches one of the built-in
+// connectivity probe domains (case-insensitive, trailing dot ignored).
+func IsDefaultProbeDomain(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	_, ok := defaultProbeDomainSet[h]
+	return ok
+}
+
 func buildProbeDomainSet(cfg Config) map[string]struct{} {
 	if cfg.KeepProbeLogs {
 		return nil
@@ -326,7 +348,7 @@ func (r *Reporter) shouldDropProbe(e Event) bool {
 	if r.cfg.KeepProbeLogs || len(r.probeDomains) == 0 {
 		return false
 	}
-	if e.Action != "allow" {
+	if e.Action != "allow" || e.RejectReason != "" {
 		return false
 	}
 	if e.DestPort != 80 && e.DestPort != 443 {

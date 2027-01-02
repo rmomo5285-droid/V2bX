@@ -4,6 +4,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/InazumaV/V2bX/common/accesslog"
 	"github.com/InazumaV/V2bX/common/counter"
@@ -89,7 +90,7 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 	entry.mu.Unlock()
 
 	action := "allow"
-	if rejectReason != "" {
+	if rejectReason != "" && !strings.HasPrefix(rejectReason, "shadow:") {
 		action = "reject"
 	} else if stats.State.Load() != server.StreamStateEstablished {
 		// The upstream logger reports outbound policy failures without a stream ID.
@@ -112,6 +113,15 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 	} else {
 		dialMs = uint16(d)
 	}
+	tx := stats.Tx.Load()
+	rx := stats.Rx.Load()
+	if action == "allow" {
+		if limit, err := limiter.GetLimiter(h.Tag); err == nil {
+			if dec := limit.RecordOutboundResult(format.UserTag(h.Tag, entry.user), "tcp", target, origIP, rx, time.Since(stats.InitialTime), rejectReason); dec.Shadow && rejectReason == "" {
+				rejectReason = "shadow:abuse:" + dec.Reason
+			}
+		}
+	}
 	event, ok := accesslog.NewDetailedEvent(nodeID, entry.uid, sourceIP, "tcp", target, accesslog.Details{
 		StartTime:      stats.InitialTime,
 		OrigDestIP:     origIP,
@@ -120,8 +130,8 @@ func (h *HookServer) UntraceStream(stream server.HyStream) {
 		SniffProtocol:  sniffProto,
 		OutboundTag:    h.OutboundTag,
 		CoreType:       "hy2",
-		UploadBytes:    stats.Tx.Load(),
-		DownloadBytes:  stats.Rx.Load(),
+		UploadBytes:    tx,
+		DownloadBytes:  rx,
 		DialMs:         dialMs,
 		CloseReason:    stats.CloseReason.Load(),
 		EntryTag:       entryTag,
@@ -160,9 +170,6 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) (ok bool) {
 		return false
 	}
 	if h.EventLogger != nil && !h.EventLogger.ownsIdentity(authID, identity.(*limiter.UserLimitInfo)) {
-		return false
-	}
-	if decision := limiterinfo.CheckAbuseBlocked(format.UserTag(h.Tag, id)); decision.Reject {
 		return false
 	}
 

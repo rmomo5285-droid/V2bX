@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"sync"
 
 	"github.com/InazumaV/V2bX/api/panel"
@@ -139,6 +140,18 @@ func (c *Controller) Start() (startErr error) {
 	l.NodeID = node.Id
 	l.EntryTag = c.Options.EntryTag
 	l.OnlineMinTraffic = c.effectiveDeviceOnlineMinTraffic(node) * 1000
+	var autoLoopDomains []string
+	if c.apiClient != nil && c.apiClient.APIHost != "" {
+		if u, parseErr := url.Parse(c.apiClient.APIHost); parseErr == nil && u.Hostname() != "" {
+			autoLoopDomains = append(autoLoopDomains, u.Hostname())
+		}
+	}
+	if c.Options != nil && c.Options.CertConfig != nil && c.Options.CertConfig.CertDomain != "" {
+		autoLoopDomains = append(autoLoopDomains, c.Options.CertConfig.CertDomain)
+	}
+	if len(autoLoopDomains) > 0 {
+		l.AddProxyLoopTargets(autoLoopDomains, nil)
+	}
 	// add rule limiter
 	if err = l.UpdateRule(&node.Rules); err != nil {
 		return fmt.Errorf("update rule error: %s", err)

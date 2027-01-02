@@ -30,6 +30,7 @@ type Limiter struct {
 	NodeID           int
 	EntryTag         string
 	OnlineMinTraffic int64
+	DeviceLimitGrace int
 	activeTCP        atomic.Int32
 	activeUDP        atomic.Int32
 	onlineMu         sync.Mutex
@@ -40,10 +41,13 @@ type Limiter struct {
 	userStateMu      sync.RWMutex
 	abuse            *abuseGuard
 	audit            *rejectionAudit
+	DomainSuffixes   map[string]struct{}
 	DomainRules      []*regexp.Regexp
 	ProtocolRules    []string
 	PortRules        []panel.PortRule
 	IPRules          []netip.Prefix
+	proxyLoopDomains map[string]struct{}
+	proxyLoopIPs     []netip.Prefix
 	SpeedLimit       int
 	UserOnlineIP     *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
 	OldUserOnline    *sync.Map      // Key: Ip, value: Uid
@@ -63,16 +67,37 @@ type UserLimitInfo struct {
 	OverLimit         atomic.Bool
 }
 
+const defaultProxyLoopListPath = "/etc/V2bX/cluster_nodes.txt"
+
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
+	grace := 1
+	if l != nil {
+		if l.DeviceLimitGrace < 0 {
+			grace = 0
+		} else if l.DeviceLimitGrace > 0 {
+			grace = l.DeviceLimitGrace
+		}
+	}
 	info := &Limiter{
-		SpeedLimit:    l.SpeedLimit,
-		abuse:         newAbuseGuard(l.AbuseGuardConfig),
-		audit:         newRejectionAudit(l.AbuseGuardConfig),
-		UserOnlineIP:  new(sync.Map),
-		UserLimitInfo: new(sync.Map),
-		SpeedLimiter:  new(sync.Map),
-		AliveList:     cloneIntMap(aliveList),
-		OldUserOnline: new(sync.Map),
+		SpeedLimit:       l.SpeedLimit,
+		DeviceLimitGrace: grace,
+		abuse:            newAbuseGuard(l.AbuseGuardConfig),
+		audit:            newRejectionAudit(l.AbuseGuardConfig),
+		UserOnlineIP:     new(sync.Map),
+		UserLimitInfo:    new(sync.Map),
+		SpeedLimiter:     new(sync.Map),
+		AliveList:        cloneIntMap(aliveList),
+		OldUserOnline:    new(sync.Map),
+	}
+	if l != nil && l.AbuseGuardConfig != nil {
+		if len(l.AbuseGuardConfig.ProxyLoopDomains) > 0 || len(l.AbuseGuardConfig.ProxyLoopIPs) > 0 {
+			info.AddProxyLoopTargets(l.AbuseGuardConfig.ProxyLoopDomains, l.AbuseGuardConfig.ProxyLoopIPs)
+		}
+		if l.AbuseGuardConfig.ProxyLoopListPath != "" {
+			info.LoadProxyLoopFile(l.AbuseGuardConfig.ProxyLoopListPath)
+		} else {
+			info.LoadProxyLoopFile(defaultProxyLoopListPath)
+		}
 	}
 	uuidmap := make(map[string]int)
 	for i := range users {
@@ -232,23 +257,43 @@ func (l *Limiter) removeUserLocked(tag string, user panel.UserInfo) {
 // RuleSnapshot is an immutable snapshot of the active routing rules.
 // Its contents are intentionally opaque outside this package.
 type RuleSnapshot struct {
-	domainRules   []*regexp.Regexp
-	protocolRules []string
-	portRules     []panel.PortRule
-	ipRules       []netip.Prefix
+	domainSuffixes map[string]struct{}
+	domainRules    []*regexp.Regexp
+	protocolRules  []string
+	portRules      []panel.PortRule
+	ipRules        []netip.Prefix
+}
+
+func cloneStringSet(src map[string]struct{}) map[string]struct{} {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]struct{}, len(src))
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+	return dst
 }
 
 func CompileRuleSnapshot(rule *panel.Rules) (RuleSnapshot, error) {
 	if rule == nil {
 		return RuleSnapshot{}, errors.New("rules cannot be nil")
 	}
-	compiled := make([]*regexp.Regexp, len(rule.Regexp))
+	var suffixes map[string]struct{}
+	var compiled []*regexp.Regexp
 	for i := range rule.Regexp {
+		if dom, ok := extractSuffixDomain(rule.Regexp[i]); ok {
+			if suffixes == nil {
+				suffixes = make(map[string]struct{})
+			}
+			suffixes[dom] = struct{}{}
+			continue
+		}
 		pattern, err := regexp.Compile(rule.Regexp[i])
 		if err != nil {
 			return RuleSnapshot{}, fmt.Errorf("invalid domain rule %d (%q): %w", i, rule.Regexp[i], err)
 		}
-		compiled[i] = pattern
+		compiled = append(compiled, pattern)
 	}
 	ports, err := compilePortRules(rule.Ports)
 	if err != nil {
@@ -259,10 +304,11 @@ func CompileRuleSnapshot(rule *panel.Rules) (RuleSnapshot, error) {
 		return RuleSnapshot{}, err
 	}
 	return RuleSnapshot{
-		domainRules:   compiled,
-		protocolRules: append([]string(nil), rule.Protocol...),
-		portRules:     ports,
-		ipRules:       ipRules,
+		domainSuffixes: suffixes,
+		domainRules:    compiled,
+		protocolRules:  append([]string(nil), rule.Protocol...),
+		portRules:      ports,
+		ipRules:        ipRules,
 	}, nil
 }
 
@@ -270,15 +316,17 @@ func (l *Limiter) SnapshotRules() RuleSnapshot {
 	l.ruleMu.RLock()
 	defer l.ruleMu.RUnlock()
 	return RuleSnapshot{
-		domainRules:   append([]*regexp.Regexp(nil), l.DomainRules...),
-		protocolRules: append([]string(nil), l.ProtocolRules...),
-		portRules:     append([]panel.PortRule(nil), l.PortRules...),
-		ipRules:       append([]netip.Prefix(nil), l.IPRules...),
+		domainSuffixes: cloneStringSet(l.DomainSuffixes),
+		domainRules:    append([]*regexp.Regexp(nil), l.DomainRules...),
+		protocolRules:  append([]string(nil), l.ProtocolRules...),
+		portRules:      append([]panel.PortRule(nil), l.PortRules...),
+		ipRules:        append([]netip.Prefix(nil), l.IPRules...),
 	}
 }
 
 func (l *Limiter) RestoreRules(snapshot RuleSnapshot) {
 	l.ruleMu.Lock()
+	l.DomainSuffixes = cloneStringSet(snapshot.domainSuffixes)
 	l.DomainRules = append([]*regexp.Regexp(nil), snapshot.domainRules...)
 	l.ProtocolRules = append([]string(nil), snapshot.protocolRules...)
 	l.PortRules = append([]panel.PortRule(nil), snapshot.portRules...)
@@ -354,6 +402,20 @@ func (l *Limiter) CheckUDPDatagram(taguuid, destination string) AbuseDecision {
 		return AbuseDecision{Reject: true, Reason: "inactive_user"}
 	}
 	return l.abuse.checkOutboundActivity(taguuid, destination, time.Now(), true, false)
+}
+
+// RecordOutboundResult feeds closed connection/session outcomes into Abuse Guard v2
+// so scan limits only trigger on zero-reply short-lived (<3s) probes.
+func (l *Limiter) RecordOutboundResult(taguuid, network, destination, resolvedIP string, downloadBytes uint64, duration time.Duration, rejectReason string) AbuseDecision {
+	if l == nil || l.abuse == nil {
+		return AbuseDecision{}
+	}
+	l.userStateMu.RLock()
+	defer l.userStateMu.RUnlock()
+	if _, active := l.UserLimitInfo.Load(taguuid); !active {
+		return AbuseDecision{}
+	}
+	return l.abuse.recordOutboundResult(taguuid, network, destination, resolvedIP, downloadBytes, duration, rejectReason, time.Now())
 }
 
 // UserLabel returns an audit-safe identifier for an authenticated user key.

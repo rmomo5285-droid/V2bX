@@ -342,11 +342,17 @@ func (l *serverLogger) emitUDPSession(limiterinfo *limiter.Limiter, sess hyUDPSe
 	} else if action == "allow" && sess.target != "" {
 		udpTargets = 1
 	}
+	origIP := rejectedDestinationIP(err)
+	if action == "allow" && limiterinfo != nil {
+		if dec := limiterinfo.RecordOutboundResult(format.UserTag(l.Tag, sess.user), "udp", sess.target, origIP, rx, time.Since(sess.start), reason); dec.Shadow && reason == "" {
+			reason = "shadow:abuse:" + dec.Reason
+		}
+	}
 	details := accesslog.Details{
 		StartTime:      sess.start,
 		Action:         action,
 		RejectReason:   reason,
-		OrigDestIP:     rejectedDestinationIP(err),
+		OrigDestIP:     origIP,
 		OutboundTag:    sess.outboundTag,
 		CoreType:       "hy2",
 		UploadBytes:    tx,

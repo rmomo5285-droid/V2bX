@@ -4,6 +4,7 @@ type LimitConfig struct {
 	EnableRealtime          bool                     `json:"EnableRealtime"`
 	SpeedLimit              int                      `json:"SpeedLimit"`
 	IPLimit                 int                      `json:"DeviceLimit"`
+	DeviceLimitGrace        int                      `json:"DeviceLimitGrace"` // 0 -> default +1 grace slot; negative disables grace
 	ConnLimit               int                      `json:"ConnLimit"`
 	AbuseGuardConfig        *AbuseGuardConfig        `json:"AbuseGuardConfig"`
 	EnableIpRecorder        bool                     `json:"EnableIpRecorder"`
@@ -28,6 +29,19 @@ type AbuseGuardConfig struct {
 	MaxUDPDistinctPorts        int `json:"MaxUDPDistinctPorts"`
 	BlockSeconds               int `json:"BlockSeconds"`
 	MaxTrackedUsers            int `json:"MaxTrackedUsers"`
+	// Abuse Guard v2 (auto-active when Enable is true unless LegacyMode is set).
+	ShadowMode               bool     `json:"ShadowMode"`
+	LegacyMode               bool     `json:"LegacyMode"`
+	ScanWindowSeconds        int      `json:"ScanWindowSeconds"`
+	CooldownSeconds          int      `json:"CooldownSeconds"`
+	OutboundRatePerMinute    int      `json:"OutboundRatePerMinute"`
+	MaxFailedDistinctIPs     int      `json:"MaxFailedDistinctIPs"`
+	MaxFailedDistinctSubnets int      `json:"MaxFailedDistinctSubnets"`
+	MaxFailedPortsPerHost    int      `json:"MaxFailedPortsPerHost"`
+	MaxFailedDestinations    int      `json:"MaxFailedDestinations"`
+	ProxyLoopDomains         []string `json:"ProxyLoopDomains"`
+	ProxyLoopIPs             []string `json:"ProxyLoopIPs"`
+	ProxyLoopListPath        string   `json:"ProxyLoopListPath"`
 }
 
 type RecorderConfig struct {

@@ -183,6 +183,9 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	// clear memory
 	runtime.GC()
+	// start non-fatal SIGUSR1 goroutine stack summary dumper on Linux
+	stopDiag := startDiagSignalHandler()
+	defer stopDiag()
 	// wait exit signal
 	{
 		osSignals := make(chan os.Signal, 1)

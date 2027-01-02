@@ -2,6 +2,7 @@ package hy2
 
 import (
 	"container/list"
+	"context"
 	"net"
 	"strings"
 	"sync"
@@ -11,7 +12,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const maxCachedDNSHosts = 4096
+const (
+	maxCachedDNSHosts = 4096
+	dnsLookupTimeout  = 5 * time.Second
+	dnsErrorCacheTTL  = 3 * time.Second
+)
 
 type dnsCacheEntry struct {
 	host    string
@@ -76,14 +81,27 @@ func (c *outboundDNSCache) get(host string) *outbounds.ResolveInfo {
 			return info, nil
 		}
 		addr := &outbounds.AddrEx{Host: host}
-		err := c.resolver.CheckUDP(addr)
-		info := cloneResolveInfo(addr.ResolveInfo)
-		if info == nil {
-			info = &outbounds.ResolveInfo{Err: err}
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			err = c.resolver.CheckUDP(addr)
+		}()
+		timer := time.NewTimer(dnsLookupTimeout)
+		var info *outbounds.ResolveInfo
+		select {
+		case <-done:
+			timer.Stop()
+			info = cloneResolveInfo(addr.ResolveInfo)
+			if info == nil {
+				info = &outbounds.ResolveInfo{Err: err}
+			}
+		case <-timer.C:
+			info = &outbounds.ResolveInfo{Err: context.DeadlineExceeded}
 		}
 		ttl := 30 * time.Second
 		if info.Err != nil || len(info.IPv4)+len(info.IPv6) == 0 {
-			ttl = time.Second
+			ttl = dnsErrorCacheTTL
 		}
 		c.mu.Lock()
 		if len(c.entries) >= maxCachedDNSHosts {

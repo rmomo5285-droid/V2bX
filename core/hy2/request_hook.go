@@ -137,7 +137,7 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 			hasUser = user != ""
 		}
 	}
-	if hasUser && entry != nil && entry.sourceIP != "" {
+	if hasUser && entry != nil && entry.sourceIP != "" && !limiter.IsDeviceLimitExemptTarget(*reqAddr) {
 		if _, reject := limit.CheckLimit(format.UserTag(h.tag, user), entry.sourceIP, true, false); reject {
 			entry.mu.Lock()
 			entry.rejectReason = "device_limit"
@@ -150,6 +150,22 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 		entry.mu.Lock()
 		entry.sniffProto = sniffProto
 		entry.mu.Unlock()
+	}
+	if safety, reject := limiter.CheckSafetyDestination("tcp", *reqAddr); reject {
+		if entry != nil {
+			entry.mu.Lock()
+			entry.rejectReason = "safety:" + safety
+			entry.mu.Unlock()
+		}
+		return putback, safetyRuleRejection(safety, *reqAddr)
+	}
+	if limit.CheckProxyLoop(*reqAddr) {
+		if entry != nil {
+			entry.mu.Lock()
+			entry.rejectReason = "safety:proxy_loop"
+			entry.mu.Unlock()
+		}
+		return putback, safetyRuleRejection("proxy_loop", *reqAddr)
 	}
 	if reason, ruleErr := h.enforcePanelRules(limit, user, "tcp", *reqAddr, putback); ruleErr != nil {
 		if entry != nil {
@@ -187,6 +203,10 @@ func (h *policyRequestHook) TCP(stream server.HyStream, reqAddr *string) ([]byte
 					zap.Time("blocked_until", decision.BlockedUntil))
 			}
 			return putback, fmt.Errorf("%w: %s", errAbuseGuardRejected, decision.Reason)
+		} else if decision.Shadow && decision.Reason != "" && entry != nil {
+			entry.mu.Lock()
+			entry.rejectReason = "shadow:abuse:" + decision.Reason
+			entry.mu.Unlock()
 		}
 	}
 	return putback, nil

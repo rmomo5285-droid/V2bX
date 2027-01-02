@@ -12,6 +12,7 @@ import (
 func TestAbuseGuardBlocksDistinctIPScan(t *testing.T) {
 	guard := newAbuseGuard(&conf.AbuseGuardConfig{
 		Enable:                  true,
+		LegacyMode:              true,
 		WindowSeconds:           10,
 		MaxClientConnections:    100,
 		MaxOutboundConnections:  100,
@@ -42,6 +43,7 @@ func TestAbuseGuardBlocksDistinctIPScan(t *testing.T) {
 func TestAbuseGuardResetsAfterBlock(t *testing.T) {
 	guard := newAbuseGuard(&conf.AbuseGuardConfig{
 		Enable:                  true,
+		LegacyMode:              true,
 		WindowSeconds:           1,
 		MaxClientConnections:    1,
 		MaxOutboundConnections:  100,
@@ -82,22 +84,23 @@ func TestAbuseGuardRejectsNewStateAtCapacity(t *testing.T) {
 func TestUDPFlowGuardBlocksSameSessionTargetFanout(t *testing.T) {
 	guard := newAbuseGuard(&conf.AbuseGuardConfig{
 		Enable:                  true,
+		LegacyMode:              true,
 		MaxDistinctDestinations: 10,
 		MaxDistinctIPTargets:    2,
 		MaxDistinctPorts:        2,
 	})
 	flow := (&Limiter{abuse: guard}).NewUDPFlowGuard()
-	if decision := flow.Check("192.0.2.1:53"); decision.Reject {
+	if decision := flow.Check("192.0.2.1:5355"); decision.Reject {
 		t.Fatalf("first target rejected: %+v", decision)
 	}
-	if decision := flow.Check("192.0.2.2:53"); decision.Reject {
+	if decision := flow.Check("192.0.2.2:5355"); decision.Reject {
 		t.Fatalf("second target rejected: %+v", decision)
 	}
-	decision := flow.Check("192.0.2.3:53")
+	decision := flow.Check("192.0.2.3:5355")
 	if !decision.Reject || decision.Reason != "udp_flow_ip_scan" {
 		t.Fatalf("third IP decision = %+v, want udp_flow_ip_scan", decision)
 	}
-	if decision := flow.Check("192.0.2.1:54"); !decision.Reject {
+	if decision := flow.Check("192.0.2.1:5356"); !decision.Reject {
 		t.Fatal("blocked UDP flow became usable again")
 	}
 }
@@ -126,6 +129,7 @@ func TestSplitDestination(t *testing.T) {
 func TestAbuseGuardSeparatesTCPAndUDP(t *testing.T) {
 	guard := newAbuseGuard(&conf.AbuseGuardConfig{
 		Enable:                  true,
+		LegacyMode:              true,
 		MaxOutboundConnections:  3,
 		MaxDistinctPorts:        1,
 		MaxUDPDistinctIPTargets: 2,
@@ -170,6 +174,7 @@ func TestAbuseGuardUsesRollingTargetAndConnectionWindows(t *testing.T) {
 	start := time.Unix(1000, 0)
 	guard := newAbuseGuard(&conf.AbuseGuardConfig{
 		Enable:                  true,
+		LegacyMode:              true,
 		WindowSeconds:           10,
 		MaxOutboundConnections:  2,
 		MaxDistinctDestinations: 2,
@@ -194,7 +199,7 @@ func TestAbuseGuardUsesRollingTargetAndConnectionWindows(t *testing.T) {
 }
 
 func TestUDPFlowGuardRecoversAfterCooldown(t *testing.T) {
-	guard := newAbuseGuard(&conf.AbuseGuardConfig{Enable: true, WindowSeconds: 2, BlockSeconds: 3, MaxUDPDistinctIPTargets: 1})
+	guard := newAbuseGuard(&conf.AbuseGuardConfig{Enable: true, LegacyMode: true, WindowSeconds: 2, BlockSeconds: 3, MaxUDPDistinctIPTargets: 1})
 	flow := (&Limiter{abuse: guard}).NewUDPFlowGuard()
 	start := time.Unix(1000, 0)
 	flow.check("192.0.2.1:50001", start)
@@ -215,7 +220,7 @@ func TestUDPFlowGuardRecoversAfterCooldown(t *testing.T) {
 
 func TestAbuseGuardCapacityReclaimsIdleEntriesAndRetainsCooldowns(t *testing.T) {
 	guard := newAbuseGuard(&conf.AbuseGuardConfig{
-		Enable: true, MaxTrackedUsers: 1, MaxClientConnections: 1, WindowSeconds: 2, BlockSeconds: 6,
+		Enable: true, LegacyMode: true, MaxTrackedUsers: 1, MaxClientConnections: 1, WindowSeconds: 2, BlockSeconds: 6,
 	})
 	start := time.Unix(1000, 0)
 	guard.checkClientConnection("old", start)
@@ -238,7 +243,7 @@ func TestUpdateUserKeepsAbuseStateAndDeviceLeases(t *testing.T) {
 	user := panel.UserInfo{Id: 42, Uuid: "credential", SpeedLimit: 5, DeviceLimit: 2}
 	const tag = "metadata"
 	const key = "metadata|credential"
-	l := AddLimiter(tag, &conf.LimitConfig{AbuseGuardConfig: &conf.AbuseGuardConfig{Enable: true, MaxDistinctPorts: 1}}, []panel.UserInfo{user}, nil)
+	l := AddLimiter(tag, &conf.LimitConfig{DeviceLimitGrace: -1, AbuseGuardConfig: &conf.AbuseGuardConfig{Enable: true, LegacyMode: true, MaxDistinctPorts: 1}}, []panel.UserInfo{user}, nil)
 	t.Cleanup(func() { DeleteLimiter(tag) })
 	l.CheckOutbound(key, "example.test:443")
 	before := l.CheckOutbound(key, "example.test:8443")
@@ -266,7 +271,7 @@ func TestUpdateUserKeepsAbuseStateAndDeviceLeases(t *testing.T) {
 }
 
 func TestAbuseGuardReclaimsAtCapacityBetweenScheduledCleanups(t *testing.T) {
-	guard := newAbuseGuard(&conf.AbuseGuardConfig{Enable: true, MaxTrackedUsers: 1, WindowSeconds: 4})
+	guard := newAbuseGuard(&conf.AbuseGuardConfig{Enable: true, LegacyMode: true, MaxTrackedUsers: 1, WindowSeconds: 4})
 	start := time.Unix(1000, 0)
 	guard.checkClientConnection("old", start)
 	guard.checkClientConnection("old", start.Add(time.Second))
@@ -318,5 +323,97 @@ func TestAbuseGuardDoesNotRecreateRemovedUser(t *testing.T) {
 	l.UpdateUser(tag, []panel.UserInfo{{Id: 43, Uuid: "new"}}, nil)
 	if decision := l.CheckOutbound("removed-user|new", "example.test:443"); decision.Reject {
 		t.Fatalf("removed user retained tracker capacity: %+v", decision)
+	}
+}
+
+func TestAbuseGuardV2SupersedesLegacyThresholdsAndExemptsNoise(t *testing.T) {
+	// Legacy 32/600s values in old config.json must NOT lock v2 into 10-minute cooldowns.
+	guard := newAbuseGuard(&conf.AbuseGuardConfig{
+		Enable:               true,
+		WindowSeconds:        10,
+		BlockSeconds:         600,
+		MaxDistinctIPTargets: 32,
+	})
+	if guard.settings.legacyMode || guard.settings.shadowMode {
+		t.Fatalf("unexpected mode defaults: %+v", guard.settings)
+	}
+	if guard.settings.block != 60*time.Second || guard.settings.window != 60*time.Second {
+		t.Fatalf("expected 60s/60s v2 defaults, got window=%v block=%v", guard.settings.window, guard.settings.block)
+	}
+
+	now := time.Unix(5000, 0)
+	const user = "n|u"
+
+	// Exempt UDP ports (DNS 53, NTP 123, STUN 3478/3479, WebRTC 19302) & probes never penalize.
+	for _, target := range []string{"1.1.1.1:53", "129.6.15.28:123", "198.51.100.1:3478", "198.51.100.2:3479", "142.250.1.1:19302", "www.gstatic.com:443", "speed.cloudflare.com:443"} {
+		if d := guard.recordOutboundResult(user, "udp", target, "", 0, 50*time.Millisecond, "", now); d.Reject {
+			t.Fatalf("exempt target %s triggered abuse: %+v", target, d)
+		}
+	}
+
+	// Normal traffic with downloadBytes > 0 or duration >= 3s never counts toward scan.
+	for i := 1; i <= 40; i++ {
+		target := "10." + strconv.Itoa(i) + ".0.1:443"
+		if d := guard.recordOutboundResult(user, "tcp", target, "", 128, 100*time.Millisecond, "", now); d.Reject {
+			t.Fatalf("successful response triggered scan: %+v", d)
+		}
+		if d := guard.recordOutboundResult(user, "tcp", target, "", 0, 4*time.Second, "", now); d.Reject {
+			t.Fatalf("long-lived session triggered scan: %+v", d)
+		}
+		if d := guard.recordOutboundResult(user, "tcp", target, "", 0, 100*time.Millisecond, "safety:proxy_loop", now); d.Reject {
+			t.Fatalf("silent drop triggered scan: %+v", d)
+		}
+	}
+
+	// True zero-reply short-lived scan across distinct /16 subnets triggers at 28 IPs & >=16 subnets.
+	for i := 1; i <= 27; i++ {
+		target := strconv.Itoa(i) + ".1.1.1:443"
+		if d := guard.recordOutboundResult(user, "tcp", target, "", 0, 100*time.Millisecond, "", now); d.Reject {
+			t.Fatalf("premature IP scan reject at %d: %+v", i, d)
+		}
+	}
+	dec := guard.recordOutboundResult(user, "tcp", "28.1.1.1:443", "", 0, 100*time.Millisecond, "", now)
+	if !dec.Reject || dec.Reason != "distinct_ip_scan" {
+		t.Fatalf("expected distinct_ip_scan at 28th failed IP across 28 /16s, got %+v", dec)
+	}
+}
+
+func TestAbuseGuardV2PerHostPortScanAndShadowMode(t *testing.T) {
+	guard := newAbuseGuard(&conf.AbuseGuardConfig{
+		Enable:     true,
+		ShadowMode: true,
+	})
+	now := time.Unix(6000, 0)
+	const user = "n|shadow"
+	for port := 1; port <= 9; port++ {
+		d := guard.recordOutboundResult(user, "tcp", "93.184.216.34:"+strconv.Itoa(port), "", 0, 100*time.Millisecond, "", now)
+		if d.Reject || d.Shadow {
+			t.Fatalf("premature port scan at port %d: %+v", port, d)
+		}
+	}
+	d := guard.recordOutboundResult(user, "tcp", "93.184.216.34:10", "", 0, 100*time.Millisecond, "", now)
+	if d.Reject || !d.Shadow || d.Reason != "distinct_port_scan" {
+		t.Fatalf("expected shadow distinct_port_scan at 10th port on same host, got %+v", d)
+	}
+	// Pre-dial check must also stay shadow (non-blocking).
+	if pre := guard.checkOutbound(user, "example.com:443", now); pre.Reject || !pre.Shadow {
+		t.Fatalf("expected shadow cooldown on pre-dial, got %+v", pre)
+	}
+}
+
+func TestAbuseGuardV2HighPortUDPFolding(t *testing.T) {
+	guard := newAbuseGuard(&conf.AbuseGuardConfig{
+		Enable:                   true,
+		MaxFailedDistinctIPs:     4,
+		MaxFailedDistinctSubnets: 1,
+	})
+	now := time.Unix(7000, 0)
+	const user = "n|game"
+	// 10 distinct IPs in the same /16 on UDP 8000 / high ports fold to at most 3 counted IPs.
+	for i := 1; i <= 10; i++ {
+		target := "45.60." + strconv.Itoa(i) + ".1:8000"
+		if d := guard.recordOutboundResult(user, "udp", target, "", 0, 100*time.Millisecond, "", now); d.Reject {
+			t.Fatalf("high-port UDP same /16 should fold to <=3 and not trigger at %d: %+v", i, d)
+		}
 	}
 }

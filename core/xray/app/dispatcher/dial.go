@@ -235,12 +235,13 @@ func filterSafeResolvedAddrs(addrs []netip.Addr) (safe []netip.Addr, firstUnsafe
 }
 
 func filterAllowedPanelAddrs(l *limiter.Limiter, addrs []netip.Addr) (allowed []netip.Addr, firstBlocked netip.Addr) {
-	if l == nil || !l.HasIPRules() {
+	if l == nil {
 		return addrs, netip.Addr{}
 	}
+	hasPanel := l.HasIPRules()
 	allowed = make([]netip.Addr, 0, len(addrs))
 	for _, addr := range addrs {
-		if l.CheckResolvedIPRule(addr.AsSlice()) {
+		if (hasPanel && l.CheckResolvedIPRule(addr.AsSlice())) || l.CheckResolvedProxyLoopIP(addr.AsSlice()) {
 			if !firstBlocked.IsValid() {
 				firstBlocked = addr
 			}
@@ -392,6 +393,10 @@ func (d *guardedSystemDialer) dialSingleIP(ctx context.Context, src net.Address,
 		result.set(ipStr, "reject", "safety:private_or_special_ip")
 		return nil, fmt.Errorf("destination rejected by node safety rule: private_or_special_ip (%s)", ipStr)
 	}
+	if result.limiter != nil && result.limiter.CheckResolvedProxyLoopIP(addr.AsSlice()) {
+		result.set(ipStr, "reject", "safety:proxy_loop")
+		return nil, fmt.Errorf("destination rejected by node safety rule: proxy_loop (%s)", ipStr)
+	}
 	if result.limiter != nil && result.limiter.CheckResolvedIPRule(addr.AsSlice()) {
 		result.set(ipStr, "reject", "panel_ip")
 		return nil, fmt.Errorf("destination rejected by panel IP rule: %s", ipStr)
@@ -431,6 +436,9 @@ func (g *guardedPacketConn) WriteTo(p []byte, addr stdnet.Addr) (int, error) {
 	case *stdnet.UDPAddr:
 		if ip, ok := netip.AddrFromSlice(a.IP); ok && limiter.IsUnsafeAddr(ip) {
 			return 0, &limiter.DestinationSafetyError{Reason: "private_or_special_ip", Target: a.String()}
+		}
+		if g.limiter != nil && g.limiter.CheckResolvedProxyLoopIP(a.IP) {
+			return 0, &limiter.DestinationSafetyError{Reason: "proxy_loop", Target: a.String()}
 		}
 		if g.limiter != nil && g.limiter.CheckResolvedIPRule(a.IP) {
 			return 0, fmt.Errorf("destination rejected by panel IP rule: %s", a.String())
